@@ -22,7 +22,7 @@ const ROLE = {
   compact: "#56d4c6",
 };
 
-const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false };
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null };
 let patchTimer = null;
 let reqSeq = 0;
 
@@ -97,6 +97,7 @@ function render() {
   $("pane-prompt").classList.toggle("hidden", S.tab !== "prompt");
   $("pane-diff").classList.toggle("hidden", S.tab !== "diff");
   $("pane-tools").classList.toggle("hidden", S.tab !== "tools");
+  $("pane-sandbox").classList.toggle("hidden", S.tab !== "sandbox");
   $("copy").textContent = S.tab === "prompt" ? "copy" : "copy prompt";
 
   const compactions = events.filter((e) => e.event.type === "compact").length;
@@ -263,6 +264,83 @@ function renderDiff(cur, prev) {
   );
 }
 
+/* ---------- sandbox ---------- */
+
+async function loadSandbox() {
+  try {
+    S.sandbox = await api("/api/sandbox");
+    renderSandbox();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function renderSandbox() {
+  const view = S.sandbox;
+  if (!view) return;
+  const c = view.capabilities;
+  const chip = (ok, label) => `<span class="chip ${ok ? "ok" : "warn"}"><i></i>${esc(label)}</span>`;
+  const usedMb = (view.usageBytes / 1048576).toFixed(1);
+  const pct = Math.min(100, (view.usageBytes / (c.limits.maxWorkspaceMb * 1048576)) * 100);
+  $("sb-caps").innerHTML = [
+    `<span class="chip">${esc(c.backend)}${c.version ? " · " + esc(c.version.replace(/^[^0-9]*/, "")) : ""}</span>`,
+    chip(c.filesystemIsolated, "fs"),
+    chip(c.networkIsolated, c.networkAllowed ? "net on" : "net off"),
+    chip(c.pidIsolated, "pid"),
+    chip(c.userIsolated, "user"),
+    `<span class="dim">cpu ${c.limits.cpuSeconds}s · mem ${c.limits.memoryMb} MB · file ${c.limits.maxFileMb} MB · tmp ${c.limits.tmpMb} MB</span>`,
+    `<span class="grow"></span>`,
+    `<span class="sb-usage"><span class="usage-bar"><i style="width:${pct}%"></i></span><b>${usedMb}</b> / ${c.limits.maxWorkspaceMb} MB</span>`,
+    `<span class="dim">${esc(c.workspace)}</span>`,
+  ].join("");
+  $("sb-snaps").innerHTML = view.snapshots.length
+    ? view.snapshots.map(snapRow).join("")
+    : `<div class="diff-empty">no snapshots yet</div>`;
+}
+
+function snapRow(snap) {
+  const when = new Date(snap.createdAt).toLocaleString("en-GB", { hour12: false });
+  return `<div class="snap">
+    <div class="snap-main"><b>${esc(snap.label)}</b><span class="dim num">${esc(snap.id.slice(0, 14))}</span></div>
+    <div class="snap-meta num dim">${fmt(snap.files)} files · ${(snap.bytes / 1024).toFixed(0)} KB · ${esc(when)}</div>
+    <div class="snap-actions">
+      <button class="btn ghost small" data-sb-restore="${esc(snap.id)}">restore</button>
+      <button class="btn ghost small" data-sb-drop="${esc(snap.id)}">drop</button>
+    </div>
+  </div>`;
+}
+
+async function sbRun() {
+  const command = $("sb-cmd").value;
+  if (!command.trim()) return;
+  $("sb-exec-summary").textContent = "running…";
+  try {
+    const exec = await api("/api/sandbox/exec", { method: "POST", body: JSON.stringify({ command }) });
+    const status = exec.error ? "error" : exec.exit === 0 ? "ok" : `exit ${exec.exit ?? "signal"}`;
+    $("sb-exec-summary").textContent = `${status} · ${exec.durationMs} ms · ${exec.backend}`;
+    const body = exec.error
+      ? exec.error
+      : [exec.stdout, exec.stderr].filter(Boolean).join("\n") || "(no output)";
+    $("sb-exec-out").innerHTML = `<div class="outcome ${exec.exit === 0 && !exec.error ? "good" : "bad"}">
+      <div class="oc-head"><b>${exec.error ? "sandbox" : "exit " + (exec.exit ?? "signal")}</b><span class="st">${exec.error ? "failed" : exec.exit === 0 ? "ok" : "non-zero"}</span><span class="grow"></span><span class="dim">${exec.durationMs} ms · ${esc(exec.backend)}</span></div>
+      <pre>${esc(body)}</pre></div>`;
+    loadSandbox();
+  } catch (err) {
+    $("sb-exec-summary").textContent = String(err);
+  }
+}
+
+async function sbSnapshot() {
+  const label = $("sb-label").value.trim() || "checkpoint";
+  await api("/api/sandbox/snapshot", { method: "POST", body: JSON.stringify({ label }) });
+  await loadSandbox();
+}
+
+async function sbCleanup() {
+  await api("/api/sandbox/cleanup", { method: "POST", body: "{}" });
+  await loadSandbox();
+}
+
 /* ---------- tools ---------- */
 
 function renderTools(d) {
@@ -341,7 +419,19 @@ const SAMPLE = [
 
 /* ---------- wiring ---------- */
 
-document.addEventListener("click", (e) => {
+document.addEventListener("click", async (e) => {
+  const restore = e.target.closest("[data-sb-restore]");
+  if (restore) {
+    await api("/api/sandbox/restore", { method: "POST", body: JSON.stringify({ id: restore.dataset.sbRestore }) });
+    await loadSandbox();
+    return;
+  }
+  const drop = e.target.closest("[data-sb-drop]");
+  if (drop) {
+    await api("/api/sandbox/drop", { method: "POST", body: JSON.stringify({ id: drop.dataset.sbDrop }) });
+    await loadSandbox();
+    return;
+  }
   const toggle = e.target.closest("[data-toggle]");
   if (toggle) {
     S.hideExcluded = !S.hideExcluded;
@@ -368,6 +458,14 @@ document.addEventListener("click", (e) => {
     S.tab = tab.dataset.tab;
     render();
   }
+});
+
+$("sb-run").onclick = sbRun;
+$("sb-snap").onclick = sbSnapshot;
+$("sb-clean").onclick = sbCleanup;
+$("sb-cmd").value = "id; echo routes=$(wc -l < /proc/net/route); ls / | tr '\\n' ' '; touch /usr/x 2>&1 || true";
+$("sb-cmd").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") sbRun();
 });
 
 $("route-run").onclick = runRoute;
@@ -408,6 +506,7 @@ load();
 async function load() {
   try {
     await applyFrom(api("/api/state"));
+    await loadSandbox();
   } catch (err) {
     $("foot-stats").textContent = "daemon unreachable";
     console.error(err);

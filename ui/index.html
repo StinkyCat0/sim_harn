@@ -45,6 +45,7 @@
       <button class="tab" data-tab="prompt">Prompt</button>
       <button class="tab" data-tab="diff">Δ previous</button>
       <button class="tab" data-tab="tools">Tools</button>
+      <button class="tab" data-tab="sandbox">Sandbox</button>
       <div class="grow"></div>
       <button class="btn ghost small" id="copy">copy prompt</button>
     </div>
@@ -66,6 +67,26 @@
     </div>
     <div class="tabpane hidden" id="pane-prompt"><pre id="prompt"></pre></div>
     <div class="tabpane hidden" id="pane-diff"><ul class="diff" id="diff"></ul></div>
+    <div class="tabpane hidden" id="pane-sandbox">
+      <div class="sb-caps" id="sb-caps"></div>
+      <div class="sb-grid">
+        <section class="sb-col">
+          <div class="pg-head"><h3>Execute</h3><span class="dim">namespaced, limited, off the host</span></div>
+          <input id="sb-cmd" class="text-input" spellcheck="false" aria-label="sandboxed command">
+          <div class="pg-actions"><button class="btn" id="sb-run">run ↵</button><span id="sb-exec-summary" class="dim num"></span></div>
+          <div id="sb-exec-out"></div>
+        </section>
+        <section class="sb-col">
+          <div class="pg-head"><h3>Snapshots</h3><span class="dim">content-addressed, under .harness</span></div>
+          <div class="pg-actions">
+            <input id="sb-label" class="text-input" value="checkpoint" aria-label="snapshot label">
+            <button class="btn" id="sb-snap">checkpoint</button>
+            <button class="btn ghost" id="sb-clean" title="delete blobs no snapshot references">cleanup</button>
+          </div>
+          <div id="sb-snaps"></div>
+        </section>
+      </div>
+    </div>
     <div class="tabpane hidden" id="pane-tools">
       <div class="tools-head">
         <span>workspace</span><code id="workspace">—</code>

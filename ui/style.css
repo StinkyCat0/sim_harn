@@ -409,3 +409,58 @@ footer .hint { overflow: hidden; text-overflow: ellipsis; }
   .tools-body { grid-template-columns: 1fr; }
   .catalog { border-right: 0; border-bottom: 1px solid var(--line); }
 }
+
+/* sandbox */
+.sb-caps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  font: 11px/1.4 var(--mono);
+  color: var(--muted);
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  font: 10.5px/1.3 var(--mono);
+  color: #b9c6d4;
+  background: #111820;
+  white-space: nowrap;
+}
+.chip i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.chip.ok { color: var(--good); border-color: rgba(111, 219, 160, .32); }
+.chip.warn { color: var(--warn); border-color: rgba(244, 185, 66, .32); }
+.sb-usage { display: inline-flex; align-items: center; gap: 7px; color: #9dabbb; }
+.sb-usage b { color: #cdd9e6; font-weight: 500; }
+.usage-bar { width: 90px; height: 5px; background: #161e27; border-radius: 3px; overflow: hidden; }
+.usage-bar i { display: block; height: 100%; background: var(--accent); }
+.sb-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(340px, 1.1fr) minmax(300px, .9fr); overflow: hidden; }
+.sb-col { min-width: 0; display: flex; flex-direction: column; padding: 10px 14px 14px; overflow: auto; border-right: 1px solid var(--line); }
+.sb-col:last-child { border-right: 0; }
+.text-input {
+  width: 100%;
+  background: #0a0e13;
+  color: #c6d2e0;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  padding: 8px 9px;
+  font: 12px/1.5 var(--mono);
+}
+.text-input:focus { outline: none; border-color: rgba(86, 212, 198, .45); }
+#sb-label { max-width: 150px; }
+.snap { border: 1px solid var(--line); border-radius: 7px; background: var(--panel); padding: 8px 9px; margin-bottom: 7px; }
+.snap-main { display: flex; align-items: baseline; gap: 8px; }
+.snap-main b { color: #d4dfeb; font-weight: 500; font-size: 12.5px; }
+.snap-meta { margin: 3px 0 7px; }
+.snap-actions { display: flex; gap: 6px; }
+
+@media (max-width: 1120px) {
+  .sb-grid { grid-template-columns: 1fr; }
+  .sb-col { border-right: 0; border-bottom: 1px solid var(--line); }
+}
