@@ -95,10 +95,7 @@
       <details class="provider" id="provider-box">
         <summary><span id="provider-state">model: not configured</span></summary>
         <div class="prov-row">
-          <select id="pv-kind">
-            <option value="openai">OpenAI-compatible</option>
-            <option value="anthropic">Anthropic</option>
-          </select>
+          <select id="pv-preset" aria-label="provider"></select>
           <input id="pv-base" class="text-input" placeholder="base url" spellcheck="false">
           <input id="pv-model" class="text-input" placeholder="model" spellcheck="false">
         </div>
@@ -109,6 +106,13 @@
           <span id="pv-status" class="dim num"></span>
         </div>
       </details>
+      <div class="loop-session">
+        <span class="num dim" id="loop-session">session: new</span>
+        <button class="btn ghost small" id="loop-new">new</button>
+        <span class="grow"></span>
+        <span class="num dim" id="loop-elapsed"></span>
+        <button class="btn ghost small hidden" id="loop-cancel">cancel</button>
+      </div>
       <div class="loop-controls">
         <input id="loop-task" class="text-input" aria-label="task" value="Survey the workspace and report what the tool layer does.">
         <label class="mini">turns<input id="loop-turns" type="number" min="1" max="50" value="12"></label>

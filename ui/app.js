@@ -22,7 +22,7 @@ const ROLE = {
   compact: "#56d4c6",
 };
 
-const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [], provider: null, logCollapsed: false };
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [], provider: null, logCollapsed: false, session: null, running: false, runId: null };
 let patchTimer = null;
 let reqSeq = 0;
 
@@ -288,8 +288,8 @@ async function loadProvider() {
     $("provider-state").textContent = state.configured
       ? `model: ${state.provider.kind} · ${state.provider.model}`
       : "model: not configured";
+    renderPresets();
     if (state.provider) {
-      $("pv-kind").value = state.provider.kind;
       $("pv-base").value = state.provider.baseUrl;
       $("pv-model").value = state.provider.model;
     }
@@ -298,9 +298,37 @@ async function loadProvider() {
   }
 }
 
+function presets() {
+  return (S.provider && S.provider.presets) || [];
+}
+
+function selectedPreset() {
+  return presets().find((preset) => preset.id === $("pv-preset").value);
+}
+
+function renderPresets() {
+  const list = presets();
+  if (!list.length) return;
+  $("pv-preset").innerHTML =
+    list.map((preset) => `<option value="${esc(preset.id)}">${esc(preset.label)}</option>`).join("") +
+    `<option value="custom">Custom (OpenAI-compatible)</option>`;
+  const current = S.provider && S.provider.provider && S.provider.provider.preset;
+  $("pv-preset").value = current && list.some((preset) => preset.id === current) ? current : current === "" ? "custom" : list[0].id;
+}
+
+function applyPreset() {
+  const preset = selectedPreset();
+  if (!preset) return;
+  $("pv-base").value = preset.baseUrl;
+  $("pv-model").value = preset.model;
+  $("pv-status").textContent = preset.needsKey ? "key required" : "local endpoint · key optional";
+}
+
 async function saveProvider() {
+  const preset = selectedPreset();
   const body = {
-    kind: $("pv-kind").value,
+    preset: preset ? preset.id : "",
+    kind: preset ? preset.kind : "openai",
     baseUrl: $("pv-base").value,
     model: $("pv-model").value,
     apiKey: $("pv-key").value,
@@ -311,6 +339,12 @@ async function saveProvider() {
     $("pv-key").value = "";
     $("pv-status").textContent = "saved";
     await loadProvider();
+    try {
+      S.session = localStorage.getItem("sim_harn:session");
+    } catch {
+      S.session = null;
+    }
+    renderSession();
     try {
       setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
     } catch {
@@ -392,6 +426,12 @@ async function runEval() {
     await loadEval();
     await loadProvider();
     try {
+      S.session = localStorage.getItem("sim_harn:session");
+    } catch {
+      S.session = null;
+    }
+    renderSession();
+    try {
       setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
     } catch {
       /* private mode */
@@ -420,11 +460,35 @@ async function loadLoop() {
   }
 }
 
+function renderSession() {
+  $("loop-session").textContent = S.session ? `session ${S.session.slice(0, 14)}` : "session: new";
+}
+
+function resetSession() {
+  S.session = null;
+  try {
+    localStorage.removeItem("sim_harn:session");
+  } catch {
+    /* private mode */
+  }
+  renderSession();
+}
+
 async function runLoop() {
+  if (S.running) return;
+  S.running = true;
+  S.runId = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`);
+  const startedAt = Date.now();
+  $("loop-cancel").classList.remove("hidden");
   $("loop-report").innerHTML = `<div class="diff-empty">running…</div>`;
+  const timer = setInterval(() => {
+    $("loop-elapsed").textContent = `${Math.floor((Date.now() - startedAt) / 1000)}s`;
+  }, 500);
   const body = {
     task: $("loop-task").value,
     policy: $("loop-model").checked ? "model" : "scripted",
+    session: S.session || undefined,
+    runId: S.runId,
     maxTurns: Number($("loop-turns").value),
     maxTotalTokens: Number($("loop-tokens").value),
     stallAfter: Number($("loop-stall").value),
@@ -435,9 +499,35 @@ async function runLoop() {
       .filter(Boolean),
   };
   try {
-    renderRun(await api("/api/run", { method: "POST", body: JSON.stringify(body) }));
+    const report = await api("/api/run", { method: "POST", body: JSON.stringify(body) });
+    if (report.session) {
+      S.session = report.session;
+      try {
+        localStorage.setItem("sim_harn:session", S.session);
+      } catch {
+        /* private mode */
+      }
+      renderSession();
+    }
+    renderRun(report);
   } catch (err) {
     $("loop-report").innerHTML = `<div class="diff-empty">${esc(String(err))}</div>`;
+  } finally {
+    S.running = false;
+    S.runId = null;
+    clearInterval(timer);
+    $("loop-elapsed").textContent = "";
+    $("loop-cancel").classList.add("hidden");
+  }
+}
+
+async function cancelRun() {
+  if (!S.runId) return;
+  $("loop-elapsed").textContent = "cancelling…";
+  try {
+    await api("/api/run/cancel", { method: "POST", body: JSON.stringify({ id: S.runId }) });
+  } catch (err) {
+    console.error(err);
   }
 }
 
@@ -648,6 +738,12 @@ document.addEventListener("click", async (e) => {
     await loadEval();
     await loadProvider();
     try {
+      S.session = localStorage.getItem("sim_harn:session");
+    } catch {
+      S.session = null;
+    }
+    renderSession();
+    try {
       setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
     } catch {
       /* private mode */
@@ -661,6 +757,12 @@ document.addEventListener("click", async (e) => {
     await loadLoop();
     await loadEval();
     await loadProvider();
+    try {
+      S.session = localStorage.getItem("sim_harn:session");
+    } catch {
+      S.session = null;
+    }
+    renderSession();
     try {
       setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
     } catch {
@@ -705,6 +807,7 @@ document.addEventListener("keydown", (e) => {
   setLogCollapsed(!S.logCollapsed);
 });
 
+$("pv-preset").onchange = applyPreset;
 $("pv-save").onclick = saveProvider;
 $("pv-test").onclick = testProvider;
 
@@ -712,6 +815,11 @@ $("eval-run").onclick = runEval;
 $("eval-refresh").onclick = loadEval;
 
 $("loop-run").onclick = runLoop;
+$("loop-new").onclick = () => {
+  resetSession();
+  $("loop-report").innerHTML = `<div class="diff-empty">no run yet</div>`;
+};
+$("loop-cancel").onclick = cancelRun;
 $("loop-task").addEventListener("keydown", (e) => {
   if (e.key === "Enter") runLoop();
 });
@@ -766,6 +874,12 @@ async function load() {
     await loadLoop();
     await loadEval();
     await loadProvider();
+    try {
+      S.session = localStorage.getItem("sim_harn:session");
+    } catch {
+      S.session = null;
+    }
+    renderSession();
     try {
       setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
     } catch {

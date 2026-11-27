@@ -597,3 +597,15 @@ main.log-collapsed .log-rail { display: flex; flex-direction: column; align-item
   text-transform: uppercase;
   color: var(--dim);
 }
+
+/* sessions */
+.loop-session {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--line);
+  font: 10.5px/1.4 var(--mono);
+  color: var(--muted);
+  background: #0c1116;
+}
