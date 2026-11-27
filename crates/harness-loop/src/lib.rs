@@ -115,6 +115,7 @@ pub struct SubRun {
     pub tokens: u32,
     pub summary: String,
     pub duration_ms: u64,
+    pub steps: Vec<StepRecord>,
     pub children: Vec<SubRun>,
 }
 
@@ -401,6 +402,7 @@ impl Runner {
                         tokens: child.tokens,
                         summary: summary.clone(),
                         duration_ms: child.duration_ms,
+                        steps: child.steps.clone(),
                         children: child.children.clone(),
                     });
                     log.push(Event::ToolResult {

@@ -14,7 +14,9 @@ use axum::{Json, Router};
 use harness_context::{compile, next_compaction, Plan};
 use harness_core::{Config, Event, LoggedEvent};
 use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
+use harness_loop::{Limits, Policy, RunReport, Runner, ScriptedPolicy, Step};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
+use serde_json::json;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -388,6 +390,133 @@ async fn route_calls(
         })
 }
 
+/// Deterministic policies: the provider is not wired yet, so the demo shows the
+/// loop, budgets, routing, and tool execution without pretending to reason.
+fn demo_agents() -> Vec<Box<dyn Policy>> {
+    vec![
+        Box::new(
+            ScriptedPolicy::new(
+                "lead",
+                vec![
+                    Step::Call {
+                        name: "list_dir".into(),
+                        args: json!({"path": ".", "depth": 1}),
+                    },
+                    Step::Call {
+                        name: "read_file".into(),
+                        args: json!({"path": "crates/harness-tools/src/lib.rs", "limit": 14}),
+                    },
+                    Step::Delegate {
+                        agent: "reviewer".into(),
+                        task: "Locate the dispatch entry point and report the file and symbol."
+                            .into(),
+                    },
+                    Step::Finish(
+                        "Surveyed the workspace, read the tool interface, and delegated the symbol lookup to reviewer."
+                            .into(),
+                    ),
+                ],
+            )
+            .closing("lead: script exhausted"),
+        ),
+        Box::new(
+            ScriptedPolicy::new(
+                "reviewer",
+                vec![
+                    Step::Call {
+                        name: "search".into(),
+                        args: json!({"pattern": "pub fn dispatch", "max_results": 3}),
+                    },
+                    Step::Finish(
+                        "dispatch is defined in crates/harness-tools/src/lib.rs; the search hit is in this run's transcript."
+                            .into(),
+                    ),
+                ],
+            )
+            .closing("reviewer: script exhausted"),
+        ),
+    ]
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentInfo {
+    name: String,
+    role: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoopInfo {
+    agents: Vec<AgentInfo>,
+    limits: Limits,
+    note: String,
+}
+
+async fn loop_info() -> Json<LoopInfo> {
+    Json(LoopInfo {
+        agents: vec![
+            AgentInfo {
+                name: "lead".into(),
+                role: "surveys the workspace and decides when to delegate".into(),
+            },
+            AgentInfo {
+                name: "reviewer".into(),
+                role: "locates symbols and reports back to the lead".into(),
+            },
+        ],
+        limits: Limits::default(),
+        note: "scripted policies: no model provider is wired yet".into(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunRequest {
+    task: Option<String>,
+    max_turns: Option<u32>,
+    max_tool_calls: Option<u32>,
+    max_total_tokens: Option<u32>,
+    stall_after: Option<u32>,
+    max_depth: Option<u32>,
+}
+
+async fn run_loop(
+    State(app): Shared,
+    Json(request): Json<RunRequest>,
+) -> Result<Json<RunReport>, (StatusCode, String)> {
+    let router = app.lock().await.router.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let mut limits = Limits::default();
+        if let Some(v) = request.max_turns {
+            limits.max_turns = v.clamp(1, 50);
+        }
+        if let Some(v) = request.max_tool_calls {
+            limits.max_tool_calls = v.clamp(1, 100);
+        }
+        if let Some(v) = request.max_total_tokens {
+            limits.max_total_tokens = v.clamp(100, 2_000_000);
+        }
+        if let Some(v) = request.stall_after {
+            limits.stall_after = v.clamp(2, 20);
+        }
+        if let Some(v) = request.max_depth {
+            limits.max_depth = v.clamp(0, 4);
+        }
+        let mut runner = Runner::new(router).limits(limits);
+        for agent in demo_agents() {
+            runner = runner.agent(agent);
+        }
+        let task = request.task.unwrap_or_else(|| {
+            "Survey the workspace and report what the tool layer does.".into()
+        });
+        runner.run("lead", &task)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
 async fn reset(State(app): Shared) -> Json<Snapshot> {
     let mut inner = app.lock().await;
     let previous = Some(inner.plan.clone());
@@ -414,6 +543,8 @@ async fn main() {
         .route("/api/simulate/{kind}", post(simulate))
         .route("/api/reset", post(reset))
         .route("/api/route", post(route_calls))
+        .route("/api/loop", get(loop_info))
+        .route("/api/run", post(run_loop))
         .route("/api/sandbox", get(sandbox_state))
         .route("/api/sandbox/exec", post(sandbox_exec))
         .route("/api/sandbox/snapshot", post(sandbox_snapshot))
