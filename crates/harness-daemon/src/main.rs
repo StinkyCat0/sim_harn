@@ -13,6 +13,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use harness_context::{compile, next_compaction, Plan};
 use harness_core::{Config, Event, LoggedEvent};
+use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -257,6 +258,115 @@ fn workspace_router() -> ToolRouter {
         .allow_shell(allow_shell)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxView {
+    capabilities: Capabilities,
+    usage_bytes: u64,
+    snapshots: Vec<SnapshotMeta>,
+}
+
+#[derive(Serialize)]
+struct Ack {
+    ok: bool,
+}
+
+fn sandbox_error(error: SandboxError) -> (StatusCode, String) {
+    let code = match error {
+        SandboxError::NotFound { .. } => StatusCode::NOT_FOUND,
+        SandboxError::Denied { .. } => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (code, error.message())
+}
+
+async fn sandbox_state(
+    State(app): Shared,
+) -> Result<Json<SandboxView>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || SandboxView {
+        capabilities: sandbox.capabilities(),
+        usage_bytes: sandbox.usage_bytes(),
+        snapshots: sandbox.snapshots(),
+    })
+    .await
+    .map(Json)
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct ExecRequest {
+    command: String,
+}
+
+async fn sandbox_exec(
+    State(app): Shared,
+    Json(request): Json<ExecRequest>,
+) -> Result<Json<Exec>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || sandbox.run(&request.command))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct LabelRequest {
+    label: String,
+}
+
+async fn sandbox_snapshot(
+    State(app): Shared,
+    Json(request): Json<LabelRequest>,
+) -> Result<Json<SnapshotMeta>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || sandbox.snapshot(&request.label))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(sandbox_error)
+}
+
+#[derive(Deserialize)]
+struct IdRequest {
+    id: String,
+}
+
+async fn sandbox_restore(
+    State(app): Shared,
+    Json(request): Json<IdRequest>,
+) -> Result<Json<RestoreReport>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || sandbox.restore(&request.id))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(sandbox_error)
+}
+
+async fn sandbox_drop(
+    State(app): Shared,
+    Json(request): Json<IdRequest>,
+) -> Result<Json<Ack>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || sandbox.drop_snapshot(&request.id))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(sandbox_error)?;
+    Ok(Json(Ack { ok: true }))
+}
+
+async fn sandbox_cleanup(
+    State(app): Shared,
+) -> Result<Json<CleanupReport>, (StatusCode, String)> {
+    let sandbox = app.lock().await.router.sandbox_arc();
+    tokio::task::spawn_blocking(move || sandbox.cleanup())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(sandbox_error)
+}
+
 #[derive(Deserialize)]
 struct RouteRequest {
     text: String,
@@ -304,6 +414,12 @@ async fn main() {
         .route("/api/simulate/{kind}", post(simulate))
         .route("/api/reset", post(reset))
         .route("/api/route", post(route_calls))
+        .route("/api/sandbox", get(sandbox_state))
+        .route("/api/sandbox/exec", post(sandbox_exec))
+        .route("/api/sandbox/snapshot", post(sandbox_snapshot))
+        .route("/api/sandbox/restore", post(sandbox_restore))
+        .route("/api/sandbox/drop", post(sandbox_drop))
+        .route("/api/sandbox/cleanup", post(sandbox_cleanup))
         .with_state(app);
 
     let port: u16 = std::env::var("HARNESS_PORT")

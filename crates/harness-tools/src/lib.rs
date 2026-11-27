@@ -445,6 +445,10 @@ impl Router {
         &self.sandbox
     }
 
+    pub fn sandbox_arc(&self) -> Arc<Sandbox> {
+        Arc::clone(&self.sandbox)
+    }
+
     pub fn dispatch(&self, call: &ParsedCall) -> ToolOutcome {
         let started = Instant::now();
         let result = self.run(call);

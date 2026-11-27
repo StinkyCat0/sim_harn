@@ -184,6 +184,7 @@ dependencies = [
  "axum",
  "harness-context",
  "harness-core",
+ "harness-sandbox",
  "harness-tools",
  "serde",
  "tokio",
