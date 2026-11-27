@@ -193,6 +193,7 @@ fn shell_reports_exit_status_as_a_result() {
     let ok = assert_ok(&router.route(&fence("shell", r#"{"command":"printf hi"}"#)));
     assert!(ok.output.contains("exit=0"));
     assert!(ok.output.contains("hi"));
+    assert!(ok.output.contains("bubblewrap") || ok.output.contains("restricted"));
 
     let failed = assert_ok(&router.route(&fence("shell", r#"{"command":"exit 3"}"#)));
     assert!(failed.output.contains("exit=3"), "{}", failed.output);

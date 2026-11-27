@@ -203,6 +203,7 @@ dependencies = [
 name = "harness-tools"
 version = "0.1.0"
 dependencies = [
+ "harness-sandbox",
  "regex",
  "serde",
  "serde_json",

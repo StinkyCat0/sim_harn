@@ -6,7 +6,10 @@
 //! because a model that invents fields is usually also wrong about intent.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+
+use harness_sandbox::Sandbox;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -408,14 +411,22 @@ mod tests {
 /// Dispatches parsed calls against one workspace root.
 pub struct Router {
     root: PathBuf,
+    sandbox: Arc<Sandbox>,
     allow_shell: bool,
     max_output: usize,
 }
 
 impl Router {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let root = root.into().canonicalize()?;
+        let mut config = harness_sandbox::Config::new(root.clone());
+        config.network = std::env::var("HARNESS_SANDBOX_NET")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let sandbox = Sandbox::new(config)?;
         Ok(Self {
-            root: root.into().canonicalize()?,
+            root,
+            sandbox: Arc::new(sandbox),
             allow_shell: true,
             max_output: 16 * 1024,
         })
@@ -428,6 +439,10 @@ impl Router {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
     }
 
     pub fn dispatch(&self, call: &ParsedCall) -> ToolOutcome {
