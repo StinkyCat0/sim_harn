@@ -66,11 +66,14 @@ not a finished claim.
 - **Guards** — hard denials and approval-gated commands before execution, prompt
   redaction of credential shapes, and verifiers (e.g. `cargo check`) run inside
   the sandbox after edits, with failures fed back.
-- **Model prompting** — OpenAI-compatible and Anthropic endpoints, a settings
-  panel, key stored at `~/.config/sim_harn/provider.json` (0600), retries with
-  backoff on 429/5xx, and a "test" call. Tick **model** in the Loop tab and your
-  prompt runs against the model with the tools; leave it off for the scripted
-  demo.
+- **Model prompting** — OpenAI-compatible, Anthropic, and Gemini endpoints with
+  presets for OpenAI, Anthropic, Gemini, OpenRouter, Groq, DeepSeek, Mistral,
+  xAI, Together, and local Ollama; key stored at
+  `~/.config/sim_harn/provider.json` (0600), retries with backoff on 429/5xx, a
+  "test" call, and local endpoints that accept an empty key. Multi-turn sessions
+  persist to `.sim_harn/sessions/`, and a run can be cancelled between steps.
+  Tick **model** in the Loop tab and your prompt runs against the model with the
+  tools; leave it off for the scripted demo.
 - **Observability and evals** — JSONL traces per run (redacted prompt, tool args,
   diff, outcomes), a five-case deterministic suite over throwaway workspaces,
   score history, and a trace viewer.
@@ -112,11 +115,17 @@ curl -s -X POST http://127.0.0.1:7411/api/provider \
 curl -s -X POST http://127.0.0.1:7411/api/provider/test
 ```
 
-`kind` is `openai` (any `/chat/completions` endpoint: OpenAI, OpenRouter, Groq,
-vLLM, Ollama's `/v1`) or `anthropic` (`/v1/messages`). Then type a task in the
-Loop panel, tick **model**, and run. The report shows the steps, tool output,
-guard refusals, verifier results, and the trace id. Replies are not streamed
-yet; a run waits for the full response.
+`kind` is `openai` (any `/chat/completions` endpoint), `anthropic`
+(`/v1/messages`), or `gemini` (`:generateContent`). The panel lists presets —
+DeepSeek is `https://api.deepseek.com/v1` with `deepseek-chat` or
+`deepseek-reasoner` — and every field stays editable for a custom gateway.
+Local endpoints (Ollama, vLLM) may omit the key.
+
+Type a task, tick **model**, run. A session id is returned and reused for
+follow-ups, so the next prompt sees the earlier turns and any recorded
+compactions; **new** starts a fresh one. **cancel** stops the run at the next
+step boundary (the in-flight request is not aborted). The report shows steps,
+tool output, guard refusals, verifier results, and the trace id.
 
 ## Layout
 
@@ -148,10 +157,12 @@ The binary is `sim_harn`; the library crates keep their `harness-` names.
 
 Neither hidden nor hand-waved:
 
-- **No streaming.** A model call blocks until the full reply; the UI shows
-  `running…`. Token-by-token output and cancel-mid-run are missing.
-- **No conversation continuation.** Each run is a fresh transcript; only the
-  workspace carries state between prompts. There is no session log to resume.
+- **No token streaming.** A model call blocks until the full reply; the UI shows
+  elapsed seconds. Cancellation is cooperative between steps, not an abort of
+  the in-flight HTTP request.
+- **Sessions have no browser.** History persists to `.sim_harn/sessions/` and
+  the current id continues across reloads, but there is no list or transcript
+  view, and old sessions are never pruned.
 - **No SIM ledger or optimizer.** Traces and evals are the evidence; grouping
   attempts by root cause, recording predicted-vs-observed edits, and the
   proposer/selector loop are not implemented.
