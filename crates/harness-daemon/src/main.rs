@@ -732,7 +732,7 @@ async fn loop_info() -> Json<LoopInfo> {
             },
         ],
         limits: Limits::default(),
-        note: "scripted policies: no model provider is wired yet".into(),
+        note: "scripted agents for the demo · connect a model above and tick model to run it".into(),
     })
 }
 
