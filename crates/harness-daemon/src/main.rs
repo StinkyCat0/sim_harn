@@ -13,6 +13,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use harness_context::{compile, next_compaction, Plan};
 use harness_core::{Config, Event, LoggedEvent};
+use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -25,6 +26,7 @@ struct Inner {
     config: Config,
     plan: Plan,
     previous: Option<Plan>,
+    router: Arc<ToolRouter>,
 }
 
 #[derive(Serialize)]
@@ -34,6 +36,8 @@ struct Snapshot {
     config: Config,
     plan: Plan,
     previous: Option<Plan>,
+    tools: &'static [ToolSpec],
+    workspace: String,
 }
 
 impl Inner {
@@ -45,6 +49,7 @@ impl Inner {
             config,
             plan,
             previous: None,
+            router: Arc::new(workspace_router()),
         };
         inner.settle();
         inner
@@ -56,6 +61,8 @@ impl Inner {
             config: self.config.clone(),
             plan: self.plan.clone(),
             previous: self.previous.clone(),
+            tools: catalog(),
+            workspace: self.router.root().display().to_string(),
         }
     }
 
@@ -236,6 +243,41 @@ async fn simulate(
     Ok(Json(inner.snapshot()))
 }
 
+/// The tool workspace: `HARNESS_ROOT`, else the daemon's cwd. Shell can be
+/// disabled with `HARNESS_ALLOW_SHELL=0`.
+fn workspace_router() -> ToolRouter {
+    let root = std::env::var_os("HARNESS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("current dir"));
+    let allow_shell = std::env::var("HARNESS_ALLOW_SHELL")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    ToolRouter::new(&root)
+        .unwrap_or_else(|e| panic!("workspace root {}: {e}", root.display()))
+        .allow_shell(allow_shell)
+}
+
+#[derive(Deserialize)]
+struct RouteRequest {
+    text: String,
+}
+
+async fn route_calls(
+    State(app): Shared,
+    Json(request): Json<RouteRequest>,
+) -> Result<Json<RouteReport>, (StatusCode, String)> {
+    let router = app.lock().await.router.clone();
+    tokio::task::spawn_blocking(move || router.route(&request.text))
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("route task failed: {e}"),
+            )
+        })
+}
+
 async fn reset(State(app): Shared) -> Json<Snapshot> {
     let mut inner = app.lock().await;
     let previous = Some(inner.plan.clone());
@@ -261,6 +303,7 @@ async fn main() {
         .route("/api/pin", post(pin))
         .route("/api/simulate/{kind}", post(simulate))
         .route("/api/reset", post(reset))
+        .route("/api/route", post(route_calls))
         .with_state(app);
 
     let port: u16 = std::env::var("HARNESS_PORT")

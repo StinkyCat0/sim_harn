@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 harness-core = { path = "../harness-core" }
 harness-context = { path = "../harness-context" }
+harness-tools = { path = "../harness-tools" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 serde.workspace = true
