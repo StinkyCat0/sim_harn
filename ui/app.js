@@ -87,11 +87,16 @@ function render() {
   $("segments").innerHTML = renderSegments(plan);
   $("prompt").textContent = plan.prompt;
   $("diff").innerHTML = renderDiff(plan, d.previous || null);
+  if (!S.toolsRendered) {
+    renderTools(d);
+    S.toolsRendered = true;
+  }
 
   for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.dataset.tab === S.tab);
   $("pane-plan").classList.toggle("hidden", S.tab !== "plan");
   $("pane-prompt").classList.toggle("hidden", S.tab !== "prompt");
   $("pane-diff").classList.toggle("hidden", S.tab !== "diff");
+  $("pane-tools").classList.toggle("hidden", S.tab !== "tools");
   $("copy").textContent = S.tab === "prompt" ? "copy" : "copy prompt";
 
   const compactions = events.filter((e) => e.event.type === "compact").length;
@@ -258,6 +263,82 @@ function renderDiff(cur, prev) {
   );
 }
 
+/* ---------- tools ---------- */
+
+function renderTools(d) {
+  $("workspace").textContent = d.workspace;
+  $("tool-count").textContent = `${d.tools.length} tools`;
+  $("catalog").innerHTML = d.tools.map(toolCard).join("");
+}
+
+function toolCard(tool, index) {
+  const rows = tool.params
+    .map(
+      (p) =>
+        `<tr><td><code>${esc(p.name)}</code></td><td>${esc(p.kind)}</td><td>${p.required ? "yes" : "—"}</td><td>${esc(p.description)}</td></tr>`
+    )
+    .join("");
+  return `<details class="tool" ${index === 0 ? "open" : ""}>
+    <summary><code>${esc(tool.name)}</code><span class="tool-sum">${esc(tool.summary)}</span></summary>
+    <p class="usage">${esc(tool.usage)}</p>
+    <table class="params">
+      <thead><tr><th>param</th><th>type</th><th>req</th><th>description</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <p class="returns"><span class="dim">returns</span> ${esc(tool.returns)}</p>
+  </details>`;
+}
+
+function errText(error) {
+  if (!error) return "unknown error";
+  const detail =
+    error.message ||
+    error.reason ||
+    (error.seconds != null ? `${error.seconds}s` : "") ||
+    error.name ||
+    "";
+  return detail ? `${error.kind}: ${detail}` : error.kind;
+}
+
+function renderRoute(report) {
+  const ms = Math.max(0.1, report.elapsedUs / 1000).toFixed(1);
+  if (report.error) {
+    $("route-summary").textContent = `parse error · ${ms} ms`;
+    $("route-out").innerHTML = `<div class="outcome bad"><div class="oc-head"><b>parse</b><span class="st">error</span><span class="grow"></span><span class="dim">${ms} ms</span></div><pre>${esc(errText(report.error))}</pre></div>`;
+    return;
+  }
+  const ok = report.outcomes.filter((o) => o.ok).length;
+  $("route-summary").textContent = `${report.calls.length} calls · ${ok} ok · ${ms} ms`;
+  $("route-out").innerHTML = report.outcomes
+    .map((outcome) => {
+      const header = `<div class="oc-head"><b>${esc(outcome.name)}</b><span class="st">${outcome.ok ? "ok" : "failed"}</span><span class="grow"></span><span class="dim">${(outcome.durationUs / 1000).toFixed(1)} ms</span></div>`;
+      const body = outcome.ok ? outcome.output : errText(outcome.error);
+      return `<div class="outcome ${outcome.ok ? "good" : "bad"}">${header}<pre>${esc(body)}</pre></div>`;
+    })
+    .join("");
+}
+
+async function runRoute() {
+  const text = $("route-input").value;
+  if (!text.trim()) return;
+  $("route-summary").textContent = "running…";
+  try {
+    renderRoute(await api("/api/route", { method: "POST", body: JSON.stringify({ text }) }));
+  } catch (err) {
+    $("route-summary").textContent = String(err);
+  }
+}
+
+const SAMPLE = [
+  "```tool read_file",
+  '{"path": "crates/harness-tools/src/lib.rs", "limit": 24}',
+  "```",
+  "",
+  "```tool search",
+  '{"pattern": "fn dispatch", "max_results": 5}',
+  "```",
+].join("\n");
+
 /* ---------- wiring ---------- */
 
 document.addEventListener("click", (e) => {
@@ -287,6 +368,12 @@ document.addEventListener("click", (e) => {
     S.tab = tab.dataset.tab;
     render();
   }
+});
+
+$("route-run").onclick = runRoute;
+$("route-input").value = SAMPLE;
+$("route-input").addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") runRoute();
 });
 
 $("add-tool").onclick = () => mutate("/api/simulate/tool");

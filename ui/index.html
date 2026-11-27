@@ -44,6 +44,7 @@
       <button class="tab on" data-tab="plan">Plan</button>
       <button class="tab" data-tab="prompt">Prompt</button>
       <button class="tab" data-tab="diff">Δ previous</button>
+      <button class="tab" data-tab="tools">Tools</button>
       <div class="grow"></div>
       <button class="btn ghost small" id="copy">copy prompt</button>
     </div>
@@ -65,6 +66,22 @@
     </div>
     <div class="tabpane hidden" id="pane-prompt"><pre id="prompt"></pre></div>
     <div class="tabpane hidden" id="pane-diff"><ul class="diff" id="diff"></ul></div>
+    <div class="tabpane hidden" id="pane-tools">
+      <div class="tools-head">
+        <span>workspace</span><code id="workspace">—</code>
+        <span class="grow"></span>
+        <span class="num" id="tool-count"></span>
+      </div>
+      <div class="tools-body">
+        <div class="catalog" id="catalog"></div>
+        <div class="playground">
+          <div class="pg-head"><h3>Router</h3><span class="dim">model output → validated calls → real execution</span></div>
+          <textarea id="route-input" spellcheck="false" aria-label="model output to route"></textarea>
+          <div class="pg-actions"><button class="btn" id="route-run">route ↵</button><span class="dim num" id="route-summary"></span></div>
+          <div id="route-out"></div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
 
