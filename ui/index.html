@@ -74,6 +74,8 @@
         <label class="mini">turns<input id="loop-turns" type="number" min="1" max="50" value="12"></label>
         <label class="mini">tokens<input id="loop-tokens" type="number" min="100" max="200000" step="100" value="120000"></label>
         <label class="mini">stall<input id="loop-stall" type="number" min="2" max="10" value="3"></label>
+        <label class="mini"><input type="checkbox" id="loop-verify" checked> verify</label>
+        <input id="loop-approve" class="text-input approve" placeholder="approve prefixes, e.g. rm, git push" aria-label="approved command prefixes">
         <button class="btn" id="loop-run">run ↵</button>
       </div>
       <div class="loop-note" id="loop-note"></div>

@@ -21,15 +21,6 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
-const ROLE = {
-  user: "#6cb2f8",
-  assistant: "#b9c6d4",
-  tool_call: "#93a1b2",
-  tool_result: "#f0a06a",
-  scratchpad: "#6fdba0",
-  memo: "#c39cf5",
-  compact: "#56d4c6",
-};
 
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null };
 let patchTimer = null;
@@ -293,6 +284,11 @@ async function runLoop() {
     maxTurns: Number($("loop-turns").value),
     maxTotalTokens: Number($("loop-tokens").value),
     stallAfter: Number($("loop-stall").value),
+    verify: $("loop-verify").checked,
+    approved: $("loop-approve").value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
   try {
     renderRun(await api("/api/run", { method: "POST", body: JSON.stringify(body) }));
@@ -306,6 +302,8 @@ function renderRun(report) {
   const head = `<div class="run-head">
     <span class="chip ${ok ? "ok" : "warn"}"><i></i>${esc(report.status)}</span>
     <span class="run-reason">${esc(report.reason)}</span>
+    ${report.blocked ? `<span class="chip warn"><i></i>${report.blocked} blocked</span>` : ""}
+    ${report.redactions ? `<span class="chip warn"><i></i>${report.redactions} redacted</span>` : ""}
     <span class="grow"></span>
     <span class="dim num">${report.turns} turns · ${report.toolCalls} calls · ${fmt(report.tokens)} ctx · ${fmt(report.totalTokens)} est · ${report.durationMs} ms</span>
   </div>`;
@@ -319,7 +317,7 @@ function renderRun(report) {
 }
 
 function stepRow(step) {
-  const glyph = { tool: "⚙", delegate: "⇢", assistant: "·", finish: "■" }[step.kind] || "·";
+  const glyph = { tool: "⚙", delegate: "⇢", assistant: "·", finish: "■", guard: "⊘", verify: "✓" }[step.kind] || "·";
   return `<li class="run-step ${step.ok ? "" : "bad"}">
     <span class="glyph">${glyph}</span>
     <span class="num dim">${step.turn}</span>
