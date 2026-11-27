@@ -45,6 +45,7 @@
       <button class="tab" data-tab="prompt">Prompt</button>
       <button class="tab" data-tab="diff">Δ previous</button>
       <button class="tab" data-tab="tools">Tools</button>
+      <button class="tab" data-tab="eval">Eval</button>
       <button class="tab" data-tab="loop">Loop</button>
       <button class="tab" data-tab="sandbox">Sandbox</button>
       <div class="grow"></div>
@@ -68,6 +69,22 @@
     </div>
     <div class="tabpane hidden" id="pane-prompt"><pre id="prompt"></pre></div>
     <div class="tabpane hidden" id="pane-diff"><ul class="diff" id="diff"></ul></div>
+    <div class="tabpane hidden" id="pane-eval">
+      <div class="eval-controls">
+        <button class="btn" id="eval-run">run suite</button>
+        <span id="eval-summary" class="dim num">not run yet</span>
+        <span class="grow"></span>
+        <button class="btn ghost" id="eval-refresh">refresh</button>
+      </div>
+      <div class="eval-body">
+        <div class="eval-report" id="eval-report"><div class="diff-empty">no eval runs yet</div></div>
+        <div class="trace-pane">
+          <div class="pg-head"><h3>Traces</h3><span class="dim">.harness/traces</span></div>
+          <div class="trace-list" id="trace-list"></div>
+          <pre id="trace-view" class="hidden"></pre>
+        </div>
+      </div>
+    </div>
     <div class="tabpane hidden" id="pane-loop">
       <div class="loop-controls">
         <input id="loop-task" class="text-input" aria-label="task" value="Survey the workspace and report what the tool layer does.">

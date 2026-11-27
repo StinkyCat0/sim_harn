@@ -21,17 +21,7 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
-const ROLE = {
-  user: "#6cb2f8",
-  assistant: "#b9c6d4",
-  tool_call: "#93a1b2",
-  tool_result: "#f0a06a",
-  scratchpad: "#6fdba0",
-  memo: "#c39cf5",
-  compact: "#56d4c6",
-};
 
-const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null };
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [] };
 let patchTimer = null;
 let reqSeq = 0;
@@ -109,6 +99,7 @@ function render() {
   $("pane-tools").classList.toggle("hidden", S.tab !== "tools");
   $("pane-sandbox").classList.toggle("hidden", S.tab !== "sandbox");
   $("pane-loop").classList.toggle("hidden", S.tab !== "loop");
+  $("pane-eval").classList.toggle("hidden", S.tab !== "eval");
   $("copy").textContent = S.tab === "prompt" ? "copy" : "copy prompt";
 
   const compactions = events.filter((e) => e.event.type === "compact").length;
@@ -273,6 +264,75 @@ function renderDiff(cur, prev) {
       )
       .join("")
   );
+}
+
+/* ---------- eval ---------- */
+
+async function loadEval() {
+  try {
+    S.eval = await api("/api/eval");
+    S.traces = await api("/api/traces");
+    renderEval();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function renderEval() {
+  const state = S.eval || {};
+  const last = state.last;
+  if (last) {
+    const prev = state.previous ? ` · prev ${Math.round(state.previous.score * 100)}%` : "";
+    $("eval-summary").textContent = `${last.passed}/${last.total} · ${Math.round(last.score * 100)}% · ${last.durationMs} ms${prev}`;
+    $("eval-report").innerHTML = last.cases.map(caseCard).join("");
+  } else {
+    $("eval-summary").textContent = "not run yet";
+    $("eval-report").innerHTML = `<div class="diff-empty">no eval runs yet</div>`;
+  }
+
+  const traces = S.traces || [];
+  $("trace-list").innerHTML = traces.length
+    ? traces
+        .map(
+          (trace) =>
+            `<button class="trace" data-trace="${esc(trace.id)}"><span>${esc(trace.id)}</span><span class="dim">${(trace.bytes / 1024).toFixed(1)} KB</span></button>`
+        )
+        .join("")
+    : `<div class="diff-empty">no traces yet</div>`;
+}
+
+function caseCard(c) {
+  return `<div class="case ${c.passed ? "ok" : "bad"}">
+    <div class="case-head">
+      <span class="chip ${c.passed ? "ok" : "warn"}"><i></i>${c.passed ? "pass" : "fail"}</span>
+      <b>${esc(c.name)}</b>
+      <span class="grow"></span>
+      <span class="dim num">${esc(c.status)} · ${c.turns} turns · ${c.toolCalls} calls · ${c.durationMs} ms</span>
+    </div>
+    <ul class="checks">${c.checks
+      .map(
+        (check) =>
+          `<li class="${check.passed ? "ok" : "bad"}"><span class="glyph">${check.passed ? "✓" : "✗"}</span><span>${esc(check.name)}</span><span class="check-detail dim">${esc(check.detail)}</span></li>`
+      )
+      .join("")}</ul>
+  </div>`;
+}
+
+async function runEval() {
+  $("eval-summary").textContent = "running…";
+  try {
+    await api("/api/eval/run", { method: "POST", body: "{}" });
+    await loadEval();
+  } catch (err) {
+    $("eval-summary").textContent = String(err);
+  }
+}
+
+async function showTrace(id) {
+  const view = await api(`/api/traces/${encodeURIComponent(id)}`);
+  const pre = $("trace-view");
+  pre.textContent = view.text;
+  pre.classList.remove("hidden");
 }
 
 /* ---------- loop ---------- */
@@ -550,6 +610,9 @@ document.addEventListener("click", async (e) => {
   }
 });
 
+$("eval-run").onclick = runEval;
+$("eval-refresh").onclick = loadEval;
+
 $("loop-run").onclick = runLoop;
 $("loop-task").addEventListener("keydown", (e) => {
   if (e.key === "Enter") runLoop();
@@ -603,6 +666,7 @@ async function load() {
     await applyFrom(api("/api/state"));
     await loadSandbox();
     await loadLoop();
+    await loadEval();
   } catch (err) {
     $("foot-stats").textContent = "daemon unreachable";
     console.error(err);
