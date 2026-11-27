@@ -21,6 +21,15 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
+const ROLE = {
+  user: "#6cb2f8",
+  assistant: "#b9c6d4",
+  tool_call: "#93a1b2",
+  tool_result: "#f0a06a",
+  scratchpad: "#6fdba0",
+  memo: "#c39cf5",
+  compact: "#56d4c6",
+};
 
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null };
 let patchTimer = null;

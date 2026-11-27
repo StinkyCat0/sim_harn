@@ -14,6 +14,7 @@ use axum::{Json, Router};
 use harness_context::{compile, next_compaction, Plan};
 use harness_core::{Config, Event, LoggedEvent};
 use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
+use harness_guard::Guardrails;
 use harness_loop::{Limits, Policy, RunReport, Runner, ScriptedPolicy, Step};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
 use serde_json::json;
@@ -406,13 +407,24 @@ fn demo_agents() -> Vec<Box<dyn Policy>> {
                         name: "read_file".into(),
                         args: json!({"path": "crates/harness-tools/src/lib.rs", "limit": 14}),
                     },
+                    Step::Call {
+                        name: "shell".into(),
+                        args: json!({"command": "rm -rf target"}),
+                    },
+                    Step::Call {
+                        name: "write_file".into(),
+                        args: json!({
+                            "path": "target/harness-demo.txt",
+                            "content": "written by the demo agent; its verification ran right after\n"
+                        }),
+                    },
                     Step::Delegate {
                         agent: "reviewer".into(),
                         task: "Locate the dispatch entry point and report the file and symbol."
                             .into(),
                     },
                     Step::Finish(
-                        "Surveyed the workspace, read the tool interface, and delegated the symbol lookup to reviewer."
+                        "Surveyed the workspace, refused a destructive command, wrote a scratch file whose verification ran, and delegated the symbol lookup to reviewer."
                             .into(),
                     ),
                 ],
@@ -479,6 +491,8 @@ struct RunRequest {
     max_total_tokens: Option<u32>,
     stall_after: Option<u32>,
     max_depth: Option<u32>,
+    verify: Option<bool>,
+    approved: Option<Vec<String>>,
 }
 
 async fn run_loop(
@@ -503,7 +517,18 @@ async fn run_loop(
         if let Some(v) = request.max_depth {
             limits.max_depth = v.clamp(0, 4);
         }
-        let mut runner = Runner::new(router).limits(limits);
+        let verifiers = if request.verify.unwrap_or(true) {
+            vec!["cargo check --offline --quiet".to_string()]
+        } else {
+            Vec::new()
+        };
+        let mut runner = Runner::new(router)
+            .limits(limits)
+            .guards(Guardrails {
+                approved: request.approved.unwrap_or_default(),
+                allow_destructive: false,
+            })
+            .verifiers(verifiers);
         for agent in demo_agents() {
             runner = runner.agent(agent);
         }
