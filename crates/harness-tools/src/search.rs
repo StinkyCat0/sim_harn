@@ -58,8 +58,11 @@ pub fn search(router: &Router, args: &Args) -> Result<String, ToolError> {
             if !re.is_match(line) {
                 continue;
             }
+            if !file_hit {
+                matched_files += 1;
+                file_hit = true;
+            }
             hits += 1;
-            file_hit = true;
             out.push_str(&format!(
                 "{}:{}: {}\n",
                 rel(router, file),
@@ -70,9 +73,6 @@ pub fn search(router: &Router, args: &Args) -> Result<String, ToolError> {
                 break 'files;
             }
         }
-        if file_hit {
-            matched_files += 1;
-        }
     }
 
     if hits == 0 {
@@ -82,7 +82,9 @@ pub fn search(router: &Router, args: &Args) -> Result<String, ToolError> {
             rel(router, &base)
         ));
     }
-    Ok(format!("{hits} matches in {matched_files} files\n{out}"))
+    let m = if hits == 1 { "match" } else { "matches" };
+    let f = if matched_files == 1 { "file" } else { "files" };
+    Ok(format!("{hits} {m} in {matched_files} {f}\n{out}"))
 }
 
 fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {

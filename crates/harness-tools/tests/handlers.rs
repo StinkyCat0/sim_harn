@@ -160,7 +160,18 @@ fn search_reports_line_numbers() {
         .route(&fence("search", r#"{"pattern":"budget_tokens"}"#));
     let out = assert_ok(&report);
     assert!(out.output.contains("README.md:2:"), "{}", out.output);
-    assert!(out.output.contains("1 matches in 1 files"), "{}", out.output);
+    assert!(out.output.contains("1 match in 1 file"), "{}", out.output);
+}
+
+#[test]
+fn search_counts_files_even_when_the_hit_cap_truncates() {
+    let temp = Temp::new();
+    std::fs::write(temp.0.join("many.txt"), "hit one\nhit two\nhit three\n").unwrap();
+    let report = temp
+        .router()
+        .route(&fence("search", r#"{"pattern":"hit","max_results":2}"#));
+    let out = assert_ok(&report);
+    assert!(out.output.starts_with("2 matches in 1 file"), "{}", out.output);
 }
 
 #[test]
