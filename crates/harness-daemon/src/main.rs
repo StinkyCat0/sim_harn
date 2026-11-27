@@ -283,6 +283,102 @@ struct Ack {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ProviderState {
+    configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<ProviderView>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderInput {
+    kind: Option<ProviderKind>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderTest {
+    ok: bool,
+    latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn provider_state() -> ProviderState {
+    match load_provider() {
+        Some(config) => ProviderState {
+            configured: true,
+            provider: Some(config.view()),
+        },
+        None => ProviderState {
+            configured: false,
+            provider: None,
+        },
+    }
+}
+
+async fn provider_get() -> Json<ProviderState> {
+    Json(provider_state())
+}
+
+async fn provider_set(
+    Json(input): Json<ProviderInput>,
+) -> Result<Json<ProviderState>, (StatusCode, String)> {
+    let kind = input.kind.unwrap_or(ProviderKind::OpenAi);
+    let mut config = load_provider()
+        .filter(|config| config.kind == kind)
+        .unwrap_or_else(|| ProviderConfig::defaults(kind));
+    config.kind = kind;
+    if let Some(base) = input.base_url.filter(|value| !value.trim().is_empty()) {
+        config.base_url = base.trim().to_string();
+    }
+    if let Some(model) = input.model.filter(|value| !value.trim().is_empty()) {
+        config.model = model.trim().to_string();
+    }
+    if let Some(key) = input.api_key.filter(|value| !value.trim().is_empty()) {
+        config.api_key = key.trim().to_string();
+    }
+    if let Some(max) = input.max_tokens {
+        config.max_tokens = max.clamp(64, 32_000);
+    }
+    harness_provider::validate(&config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    save_provider(&config).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(provider_state()))
+}
+
+async fn provider_test() -> Result<Json<ProviderTest>, (StatusCode, String)> {
+    let config = load_provider().ok_or((
+        StatusCode::BAD_REQUEST,
+        "configure a provider first".to_string(),
+    ))?;
+    let result = tokio::task::spawn_blocking(move || test_provider(&config))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(match result {
+        Ok((text, latency)) => ProviderTest {
+            ok: true,
+            latency_ms: latency as u64,
+            text: Some(text),
+            error: None,
+        },
+        Err(error) => ProviderTest {
+            ok: false,
+            latency_ms: 0,
+            text: None,
+            error: Some(error),
+        },
+    }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct EvalSummary {
     created_at: i64,
     score: f64,
@@ -651,6 +747,7 @@ struct RunRequest {
     max_depth: Option<u32>,
     verify: Option<bool>,
     approved: Option<Vec<String>>,
+    policy: Option<String>,
 }
 
 async fn run_loop(
@@ -687,16 +784,26 @@ async fn run_loop(
                 allow_destructive: false,
             })
             .verifiers(verifiers);
-        for agent in demo_agents() {
-            runner = runner.agent(agent);
-        }
         let task = request.task.unwrap_or_else(|| {
             "Survey the workspace and report what the tool layer does.".into()
         });
-        runner.run("lead", &task)
+
+        if request.policy.as_deref() == Some("model") {
+            let config = load_provider().ok_or_else(|| {
+                "no model configured: save a provider in the model panel first".to_string()
+            })?;
+            runner = runner.agent(Box::new(ProviderPolicy::new(config)));
+            Ok(runner.run("agent", &task))
+        } else {
+            for agent in demo_agents() {
+                runner = runner.agent(agent);
+            }
+            Ok(runner.run("lead", &task))
+        }
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
     Ok(Json(report))
 }
 
@@ -741,32 +848,6 @@ fn app() -> Router {
         .route("/api/sandbox/cleanup", post(sandbox_cleanup))
         .route("/api/run", post(run_loop))
         .with_state(app_state)
-}
-
-#[tokio::main]
-async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str).unwrap_or("serve") {
-        "serve" => {
-            if let Err(error) = serve().await {
-                eprintln!("sim_harn: {error}");
-                std::process::exit(1);
-            }
-        }
-        "desktop" => {
-            if let Err(error) = desktop().await {
-                eprintln!("sim_harn: {error}");
-                std::process::exit(1);
-            }
-        }
-        "-V" | "--version" => println!("sim_harn {}", env!("CARGO_PKG_VERSION")),
-        "-h" | "--help" | "help" => help(),
-        other => {
-            eprintln!("unknown command `{other}`\n");
-            help();
-            std::process::exit(2);
-        }
-    }
 }
 
 #[tokio::main]
