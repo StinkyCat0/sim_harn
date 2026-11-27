@@ -22,7 +22,7 @@ const ROLE = {
   compact: "#56d4c6",
 };
 
-const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null };
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null };
 let patchTimer = null;
 let reqSeq = 0;
 
@@ -98,6 +98,7 @@ function render() {
   $("pane-diff").classList.toggle("hidden", S.tab !== "diff");
   $("pane-tools").classList.toggle("hidden", S.tab !== "tools");
   $("pane-sandbox").classList.toggle("hidden", S.tab !== "sandbox");
+  $("pane-loop").classList.toggle("hidden", S.tab !== "loop");
   $("copy").textContent = S.tab === "prompt" ? "copy" : "copy prompt";
 
   const compactions = events.filter((e) => e.event.type === "compact").length;
@@ -264,6 +265,69 @@ function renderDiff(cur, prev) {
   );
 }
 
+/* ---------- loop ---------- */
+
+async function loadLoop() {
+  try {
+    S.loop = await api("/api/loop");
+    const agents = S.loop.agents.map((a) => a.name).join(", ");
+    $("loop-note").textContent = `${S.loop.note} · agents: ${agents}`;
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function runLoop() {
+  $("loop-report").innerHTML = `<div class="diff-empty">running…</div>`;
+  const body = {
+    task: $("loop-task").value,
+    maxTurns: Number($("loop-turns").value),
+    maxTotalTokens: Number($("loop-tokens").value),
+    stallAfter: Number($("loop-stall").value),
+  };
+  try {
+    renderRun(await api("/api/run", { method: "POST", body: JSON.stringify(body) }));
+  } catch (err) {
+    $("loop-report").innerHTML = `<div class="diff-empty">${esc(String(err))}</div>`;
+  }
+}
+
+function renderRun(report) {
+  const ok = report.status === "completed";
+  const head = `<div class="run-head">
+    <span class="chip ${ok ? "ok" : "warn"}"><i></i>${esc(report.status)}</span>
+    <span class="run-reason">${esc(report.reason)}</span>
+    <span class="grow"></span>
+    <span class="dim num">${report.turns} turns · ${report.toolCalls} calls · ${fmt(report.tokens)} ctx · ${fmt(report.totalTokens)} est · ${report.durationMs} ms</span>
+  </div>`;
+  const kids = report.children.map(subRun).join("");
+  const steps = `<ol class="run-steps">${report.steps.map(stepRow).join("")}</ol>`;
+  const final = report.finalText
+    ? `<div class="run-final"><span class="dim">final</span> ${esc(report.finalText)}</div>`
+    : "";
+  $("loop-report").innerHTML =
+    head + (kids ? `<div class="run-kids">${kids}</div>` : "") + steps + final;
+}
+
+function stepRow(step) {
+  const glyph = { tool: "⚙", delegate: "⇢", assistant: "·", finish: "■" }[step.kind] || "·";
+  return `<li class="run-step ${step.ok ? "" : "bad"}">
+    <span class="glyph">${glyph}</span>
+    <span class="num dim">${step.turn}</span>
+    <span class="step-label">${esc(step.label)}</span>
+    ${step.durationMs ? `<span class="num dim">${step.durationMs} ms</span>` : `<span></span>`}
+    <details><summary>${esc(firstLine(step.detail))}</summary><pre>${esc(step.detail)}</pre></details>
+  </li>`;
+}
+
+function subRun(child) {
+  return `<div class="subrun">
+    <div class="subrun-head"><span class="chip">${esc(child.agent)}</span><span class="dim num">${esc(child.status)}</span><span class="grow"></span><span class="dim num">${child.turns} turns · ${child.toolCalls} calls · ${child.durationMs} ms</span></div>
+    <div class="subrun-task">${esc(child.task)}</div>
+    <ol class="run-steps">${child.steps.map(stepRow).join("")}</ol>
+  </div>`;
+}
+
 /* ---------- sandbox ---------- */
 
 async function loadSandbox() {
@@ -424,12 +488,14 @@ document.addEventListener("click", async (e) => {
   if (restore) {
     await api("/api/sandbox/restore", { method: "POST", body: JSON.stringify({ id: restore.dataset.sbRestore }) });
     await loadSandbox();
+    await loadLoop();
     return;
   }
   const drop = e.target.closest("[data-sb-drop]");
   if (drop) {
     await api("/api/sandbox/drop", { method: "POST", body: JSON.stringify({ id: drop.dataset.sbDrop }) });
     await loadSandbox();
+    await loadLoop();
     return;
   }
   const toggle = e.target.closest("[data-toggle]");
@@ -458,6 +524,11 @@ document.addEventListener("click", async (e) => {
     S.tab = tab.dataset.tab;
     render();
   }
+});
+
+$("loop-run").onclick = runLoop;
+$("loop-task").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") runLoop();
 });
 
 $("sb-run").onclick = sbRun;
@@ -507,6 +578,7 @@ async function load() {
   try {
     await applyFrom(api("/api/state"));
     await loadSandbox();
+    await loadLoop();
   } catch (err) {
     $("foot-stats").textContent = "daemon unreachable";
     console.error(err);

@@ -45,6 +45,7 @@
       <button class="tab" data-tab="prompt">Prompt</button>
       <button class="tab" data-tab="diff">Δ previous</button>
       <button class="tab" data-tab="tools">Tools</button>
+      <button class="tab" data-tab="loop">Loop</button>
       <button class="tab" data-tab="sandbox">Sandbox</button>
       <div class="grow"></div>
       <button class="btn ghost small" id="copy">copy prompt</button>
@@ -67,6 +68,17 @@
     </div>
     <div class="tabpane hidden" id="pane-prompt"><pre id="prompt"></pre></div>
     <div class="tabpane hidden" id="pane-diff"><ul class="diff" id="diff"></ul></div>
+    <div class="tabpane hidden" id="pane-loop">
+      <div class="loop-controls">
+        <input id="loop-task" class="text-input" aria-label="task" value="Survey the workspace and report what the tool layer does.">
+        <label class="mini">turns<input id="loop-turns" type="number" min="1" max="50" value="12"></label>
+        <label class="mini">tokens<input id="loop-tokens" type="number" min="100" max="200000" step="100" value="120000"></label>
+        <label class="mini">stall<input id="loop-stall" type="number" min="2" max="10" value="3"></label>
+        <button class="btn" id="loop-run">run ↵</button>
+      </div>
+      <div class="loop-note" id="loop-note"></div>
+      <div class="loop-report" id="loop-report"><div class="diff-empty">no run yet</div></div>
+    </div>
     <div class="tabpane hidden" id="pane-sandbox">
       <div class="sb-caps" id="sb-caps"></div>
       <div class="sb-grid">
