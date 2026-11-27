@@ -21,6 +21,41 @@ pub enum Kind {
     OpenAi,
     #[serde(rename = "anthropic")]
     Anthropic,
+    #[serde(rename = "gemini")]
+    Gemini,
+}
+
+/// Presets are just base URLs and default models; every one is editable.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    pub base_url: &'static str,
+    pub model: &'static str,
+    pub needs_key: bool,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset { id: "openai", label: "OpenAI", kind: Kind::OpenAi, base_url: "https://api.openai.com/v1", model: "gpt-4o-mini", needs_key: true },
+    Preset { id: "anthropic", label: "Anthropic", kind: Kind::Anthropic, base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5", needs_key: true },
+    Preset { id: "gemini", label: "Google Gemini", kind: Kind::Gemini, base_url: "https://generativelanguage.googleapis.com", model: "gemini-2.0-flash", needs_key: true },
+    Preset { id: "openrouter", label: "OpenRouter", kind: Kind::OpenAi, base_url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat", needs_key: true },
+    Preset { id: "groq", label: "Groq", kind: Kind::OpenAi, base_url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile", needs_key: true },
+    Preset { id: "deepseek", label: "DeepSeek", kind: Kind::OpenAi, base_url: "https://api.deepseek.com/v1", model: "deepseek-chat", needs_key: true },
+    Preset { id: "mistral", label: "Mistral", kind: Kind::OpenAi, base_url: "https://api.mistral.ai/v1", model: "mistral-large-latest", needs_key: true },
+    Preset { id: "xai", label: "xAI", kind: Kind::OpenAi, base_url: "https://api.x.ai/v1", model: "grok-2-latest", needs_key: true },
+    Preset { id: "together", label: "Together", kind: Kind::OpenAi, base_url: "https://api.together.xyz/v1", model: "meta-llama/Llama-3.3-70B-Instruct-Turbo", needs_key: true },
+    Preset { id: "ollama", label: "Ollama (local)", kind: Kind::OpenAi, base_url: "http://127.0.0.1:11434/v1", model: "llama3.2", needs_key: false },
+];
+
+pub fn presets() -> Vec<Preset> {
+    PRESETS.to_vec()
+}
+
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|preset| preset.id == id)
 }
 
 fn default_max_tokens() -> u32 {
@@ -31,6 +66,8 @@ fn default_max_tokens() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
     pub kind: Kind,
+    #[serde(default)]
+    pub preset: String,
     pub base_url: String,
     pub model: String,
     pub api_key: String,
@@ -40,22 +77,37 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     pub fn defaults(kind: Kind) -> Self {
-        let (base_url, model) = match kind {
-            Kind::OpenAi => ("https://api.openai.com/v1", "gpt-4o-mini"),
-            Kind::Anthropic => ("https://api.anthropic.com", "claude-sonnet-4-5"),
+        let id = match kind {
+            Kind::OpenAi => "openai",
+            Kind::Anthropic => "anthropic",
+            Kind::Gemini => "gemini",
         };
-        Self {
+        Self::from_preset(id).unwrap_or(Self {
             kind,
-            base_url: base_url.into(),
-            model: model.into(),
+            preset: String::new(),
+            base_url: String::new(),
+            model: String::new(),
             api_key: String::new(),
             max_tokens: default_max_tokens(),
-        }
+        })
+    }
+
+    pub fn from_preset(id: &str) -> Option<Self> {
+        let preset = preset(id)?;
+        Some(Self {
+            kind: preset.kind,
+            preset: preset.id.to_string(),
+            base_url: preset.base_url.to_string(),
+            model: preset.model.to_string(),
+            api_key: String::new(),
+            max_tokens: default_max_tokens(),
+        })
     }
 
     pub fn view(&self) -> ProviderView {
         ProviderView {
             kind: self.kind,
+            preset: self.preset.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             max_tokens: self.max_tokens,
@@ -68,6 +120,7 @@ impl ProviderConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
     pub kind: Kind,
+    pub preset: String,
     pub base_url: String,
     pub model: String,
     pub max_tokens: u32,
@@ -105,6 +158,10 @@ pub fn save(config: &ProviderConfig) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn is_local(base_url: &str) -> bool {
+    base_url.contains("127.0.0.1") || base_url.contains("localhost") || base_url.contains("[::1]")
+}
+
 pub fn validate(config: &ProviderConfig) -> Result<(), String> {
     if !config.base_url.starts_with("http://") && !config.base_url.starts_with("https://") {
         return Err("base url must start with http:// or https://".into());
@@ -112,8 +169,8 @@ pub fn validate(config: &ProviderConfig) -> Result<(), String> {
     if config.model.trim().is_empty() {
         return Err("model must not be empty".into());
     }
-    if config.api_key.trim().is_empty() {
-        return Err("an api key is required".into());
+    if config.api_key.trim().is_empty() && !is_local(&config.base_url) {
+        return Err("an api key is required (local endpoints may omit it)".into());
     }
     Ok(())
 }
@@ -199,6 +256,10 @@ pub fn endpoint(config: &ProviderConfig) -> String {
     match config.kind {
         Kind::OpenAi => format!("{base}/chat/completions"),
         Kind::Anthropic => format!("{base}/v1/messages"),
+        Kind::Gemini => format!(
+            "{base}/v1beta/models/{}:generateContent",
+            config.model.trim()
+        ),
     }
 }
 
@@ -211,6 +272,10 @@ fn headers(config: &ProviderConfig) -> Vec<(&'static str, String)> {
         Kind::Anthropic => vec![
             ("x-api-key", config.api_key.clone()),
             ("anthropic-version", "2023-06-01".into()),
+            ("Content-Type", "application/json".into()),
+        ],
+        Kind::Gemini => vec![
+            ("x-goog-api-key", config.api_key.clone()),
             ("Content-Type", "application/json".into()),
         ],
     }
@@ -263,6 +328,14 @@ pub fn anthropic_tool(spec: &ToolSpec) -> Value {
     })
 }
 
+pub fn gemini_tool(spec: &ToolSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "description": description(spec),
+        "parameters": input_schema(spec),
+    })
+}
+
 pub fn request_body(config: &ProviderConfig, prompt: &str, tools: &[ToolSpec]) -> Value {
     match config.kind {
         Kind::OpenAi => json!({
@@ -278,6 +351,11 @@ pub fn request_body(config: &ProviderConfig, prompt: &str, tools: &[ToolSpec]) -
             "max_tokens": config.max_tokens,
             "messages": [{ "role": "user", "content": prompt }],
             "tools": tools.iter().map(anthropic_tool).collect::<Vec<_>>(),
+        }),
+        Kind::Gemini => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            "tools": [{ "functionDeclarations": tools.iter().map(gemini_tool).collect::<Vec<_>>() }],
+            "generationConfig": { "maxOutputTokens": config.max_tokens },
         }),
     }
 }
@@ -311,6 +389,33 @@ pub fn parse_reply(kind: Kind, body: &Value) -> Result<Reply, String> {
                 }
             }
             Ok(Reply { text, calls })
+        }
+        Kind::Gemini => {
+            let parts = body
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .ok_or("reply has no candidates[0].content.parts")?;
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            for part in parts {
+                if let Some(chunk) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(chunk);
+                }
+                if let Some(call) = part.get("functionCall") {
+                    let name = call
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("functionCall is missing name")?;
+                    calls.push((
+                        name.to_string(),
+                        call.get("args").cloned().unwrap_or_else(|| json!({})),
+                    ));
+                }
+            }
+            Ok(Reply {
+                text: text.trim().to_string(),
+                calls,
+            })
         }
         Kind::Anthropic => {
             let blocks = body

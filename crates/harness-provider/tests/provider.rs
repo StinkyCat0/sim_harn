@@ -275,3 +275,66 @@ fn config_validation_is_specific() {
         .unwrap_err()
         .contains("model"));
 }
+
+#[test]
+fn presets_cover_the_main_providers() {
+    let ids: Vec<&str> = harness_provider::presets()
+        .iter()
+        .map(|preset| preset.id)
+        .collect();
+    for expected in [
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "groq",
+        "deepseek",
+        "mistral",
+        "xai",
+        "together",
+        "ollama",
+    ] {
+        assert!(ids.contains(&expected), "{expected}");
+    }
+    let ollama = harness_provider::preset("ollama").unwrap();
+    assert!(!ollama.needs_key);
+    assert_eq!(ollama.kind, Kind::OpenAi);
+    let deepseek = harness_provider::preset("deepseek").unwrap();
+    assert_eq!(deepseek.kind, Kind::OpenAi);
+    assert!(deepseek.base_url.contains("deepseek.com"));
+}
+
+#[test]
+fn gemini_body_and_parse_round_trip() {
+    let mut config = ProviderConfig::defaults(Kind::Gemini);
+    config.api_key = "g-key".into();
+    config.model = "gemini-2.0-flash".into();
+    let body = harness_provider::request_body(&config, "survey", harness_tools::catalog());
+    assert_eq!(body["contents"][0]["parts"][0]["text"], "survey");
+    assert_eq!(
+        body["tools"][0]["functionDeclarations"][0]["name"],
+        "read_file"
+    );
+    assert!(harness_provider::endpoint(&config).ends_with(":generateContent"));
+
+    let reply = harness_provider::parse_reply(
+        Kind::Gemini,
+        &json!({"candidates": [{"content": {"parts": [
+            {"text": "Checking."},
+            {"functionCall": {"name": "list_dir", "args": {"path": "."}}}
+        ]}}]}),
+    )
+    .unwrap();
+    assert_eq!(reply.text, "Checking.");
+    assert_eq!(reply.calls[0].0, "list_dir");
+}
+
+#[test]
+fn local_endpoints_can_omit_the_key() {
+    let mut config = ProviderConfig::defaults(Kind::OpenAi);
+    config.base_url = "http://127.0.0.1:11434/v1".into();
+    config.api_key.clear();
+    assert!(harness_provider::validate(&config).is_ok());
+    config.base_url = "https://api.example.com/v1".into();
+    assert!(harness_provider::validate(&config).is_err());
+}
