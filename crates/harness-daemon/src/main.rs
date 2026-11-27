@@ -16,6 +16,7 @@ use harness_core::{Config, Event, LoggedEvent};
 use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
 use harness_eval::{run_suite, Report as EvalReport};
 use harness_guard::Guardrails;
+use harness_provider::{load as load_provider, save as save_provider, test as test_provider, Kind as ProviderKind, ProviderConfig, ProviderPolicy, ProviderView};
 use harness_loop::{Limits, Policy, RunReport, Runner, ScriptedPolicy, Step};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
 use serde_json::json;
@@ -726,6 +727,8 @@ fn app() -> Router {
         .route("/api/reset", post(reset))
         .route("/api/route", post(route_calls))
         .route("/api/loop", get(loop_info))
+        .route("/api/provider", get(provider_get).post(provider_set))
+        .route("/api/provider/test", post(provider_test))
         .route("/api/eval", get(eval_state))
         .route("/api/eval/run", post(eval_run))
         .route("/api/traces", get(trace_list))
@@ -738,6 +741,32 @@ fn app() -> Router {
         .route("/api/sandbox/cleanup", post(sandbox_cleanup))
         .route("/api/run", post(run_loop))
         .with_state(app_state)
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str).unwrap_or("serve") {
+        "serve" => {
+            if let Err(error) = serve().await {
+                eprintln!("sim_harn: {error}");
+                std::process::exit(1);
+            }
+        }
+        "desktop" => {
+            if let Err(error) = desktop().await {
+                eprintln!("sim_harn: {error}");
+                std::process::exit(1);
+            }
+        }
+        "-V" | "--version" => println!("sim_harn {}", env!("CARGO_PKG_VERSION")),
+        "-h" | "--help" | "help" => help(),
+        other => {
+            eprintln!("unknown command `{other}`\n");
+            help();
+            std::process::exit(2);
+        }
+    }
 }
 
 #[tokio::main]

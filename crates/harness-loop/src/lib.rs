@@ -40,6 +40,8 @@ pub enum Step {
     Delegate { agent: String, task: String },
     /// Terminal answer.
     Finish(String),
+    /// Terminal failure: provider, policy, or harness bug.
+    Fail(String),
 }
 
 /// Everything a policy may look at. `prompt` is the assembled context, so a
@@ -325,6 +327,15 @@ impl Runner {
                         tokens: token::count(&text),
                         duration_ms: 0,
                     });
+                }
+                Step::Fail(error) => {
+                    trace.event(serde_json::json!({
+                        "type": "error", "agent": name, "turn": turns,
+                        "detail": error, "ts": now_millis()
+                    }));
+                    status = Status::Error;
+                    reason = error;
+                    break;
                 }
                 Step::Finish(text) => {
                     total_tokens += token::count(&text);

@@ -21,8 +21,18 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
+const ROLE = {
+  user: "#6cb2f8",
+  assistant: "#b9c6d4",
+  tool_call: "#93a1b2",
+  tool_result: "#f0a06a",
+  scratchpad: "#6fdba0",
+  memo: "#c39cf5",
+  compact: "#56d4c6",
+};
 
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [] };
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [], provider: null, logCollapsed: false };
 let patchTimer = null;
 let reqSeq = 0;
 
@@ -573,6 +583,12 @@ document.addEventListener("click", async (e) => {
     await loadSandbox();
     await loadLoop();
     await loadEval();
+    await loadProvider();
+    try {
+      setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
+    } catch {
+      /* private mode */
+    }
     return;
   }
   const drop = e.target.closest("[data-sb-drop]");
@@ -581,6 +597,12 @@ document.addEventListener("click", async (e) => {
     await loadSandbox();
     await loadLoop();
     await loadEval();
+    await loadProvider();
+    try {
+      setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
+    } catch {
+      /* private mode */
+    }
     return;
   }
   const toggle = e.target.closest("[data-toggle]");
