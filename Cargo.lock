@@ -130,7 +130,6 @@ dependencies = [
  "axum",
  "harness-context",
  "harness-core",
- "harness-tools",
  "serde",
  "tokio",
 ]
