@@ -1,4 +1,4 @@
-//! Content-addressed workspace snapshots under `.harness/`.
+//! Content-addressed workspace snapshots under `.sim_harn/`.
 //!
 //! A snapshot is a manifest of `path -> blob hash`; blobs are stored once and
 //! shared. Restore writes every manifest entry back and deletes files that were
@@ -60,7 +60,7 @@ pub struct CleanupReport {
 
 impl Sandbox {
     fn state_dir(&self) -> PathBuf {
-        self.root().join(".harness")
+        self.root().join(".sim_harn")
     }
 
     fn blobs_dir(&self) -> PathBuf {

@@ -3,12 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>harness · context</title>
+<title>sim_harn · context</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 </head>
 <body>
 <header>
-  <div class="brand"><span class="mark">◆</span> harness <span class="sep">/</span> <span class="dim">context</span></div>
+  <div class="brand"><span class="mark">◆</span> sim_harn <span class="sep">/</span> <span class="dim">context</span></div>
   <div class="model" id="model">—</div>
   <div class="meter-wrap">
     <div class="meter-top">
@@ -79,7 +80,7 @@
       <div class="eval-body">
         <div class="eval-report" id="eval-report"><div class="diff-empty">no eval runs yet</div></div>
         <div class="trace-pane">
-          <div class="pg-head"><h3>Traces</h3><span class="dim">.harness/traces</span></div>
+          <div class="pg-head"><h3>Traces</h3><span class="dim">.sim_harn/traces</span></div>
           <div class="trace-list" id="trace-list"></div>
           <pre id="trace-view" class="hidden"></pre>
         </div>
@@ -108,7 +109,7 @@
           <div id="sb-exec-out"></div>
         </section>
         <section class="sb-col">
-          <div class="pg-head"><h3>Snapshots</h3><span class="dim">content-addressed, under .harness</span></div>
+          <div class="pg-head"><h3>Snapshots</h3><span class="dim">content-addressed, under .sim_harn</span></div>
           <div class="pg-actions">
             <input id="sb-label" class="text-input" value="checkpoint" aria-label="snapshot label">
             <button class="btn" id="sb-snap">checkpoint</button>
@@ -141,7 +142,7 @@
   <span class="hint">○ pin keeps a step verbatim · compaction is recorded, not rewritten</span>
   <span class="grow"></span>
   <span id="foot-stats" class="num"></span>
-  <span class="num dim">127.0.0.1:7411</span>
+  <span class="num dim" id="foot-host">127.0.0.1:7411</span>
 </footer>
 <script src="/app.js"></script>
 </body>

@@ -115,7 +115,7 @@ pub fn check_call(tool: &str, args: &Value, rules: &Guardrails) -> Verdict {
                 reason: "the VCS directory is harness-owned".into(),
             };
         }
-        if path == ".harness" || path.starts_with(".harness/") {
+        if path == ".sim_harn" || path.starts_with(".sim_harn/") {
             return Verdict::Deny {
                 reason: "the harness state directory is off limits".into(),
             };
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn harness_and_vcs_paths_are_denied() {
         let rules = Guardrails::default();
-        for path in [".git/config", ".harness/blobs/x", "/etc/passwd"] {
+        for path in [".git/config", ".sim_harn/blobs/x", "/etc/passwd"] {
             let verdict = check_call("write_file", &json!({"path": path, "content": ""}), &rules);
             assert!(matches!(verdict, Verdict::Deny { .. }), "{path}");
         }

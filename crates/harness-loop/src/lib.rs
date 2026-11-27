@@ -609,7 +609,7 @@ impl Runner {
     }
 }
 
-/// One JSONL file per run under `.harness/traces`, written as the run happens
+/// One JSONL file per run under `.sim_harn/traces`, written as the run happens
 /// so a crash still leaves the prefix.
 struct TraceWriter {
     file: Option<std::fs::File>,
@@ -619,7 +619,7 @@ struct TraceWriter {
 impl TraceWriter {
     fn start(root: &std::path::Path, agent: &str) -> Self {
         let id = format!("{}-{}-{}", now_millis(), std::process::id(), agent);
-        let dir = root.join(".harness").join("traces");
+        let dir = root.join(".sim_harn").join("traces");
         let file = std::fs::create_dir_all(&dir)
             .ok()
             .and_then(|_| std::fs::File::create(dir.join(format!("{id}.jsonl"))).ok());

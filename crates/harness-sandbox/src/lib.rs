@@ -302,7 +302,7 @@ impl Sandbox {
                     .arg("/tmp");
                 cmd.arg("--bind").arg(&self.root).arg(&self.root);
                 // The harness's own store stays out of reach of sandboxed code.
-                let state = self.root.join(".harness");
+                let state = self.root.join(".sim_harn");
                 if state.exists() {
                     cmd.arg("--ro-bind").arg(&state).arg(&state);
                 }
@@ -404,7 +404,7 @@ fn tune(cmd: &mut std::process::Command) {
 }
 
 pub(crate) fn skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | "target" | "node_modules" | ".harness")
+    matches!(name, ".git" | "target" | "node_modules" | ".sim_harn")
 }
 
 fn walk_usage(dir: &Path, total: &mut u64, budget: &mut usize) {

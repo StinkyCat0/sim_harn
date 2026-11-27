@@ -148,6 +148,7 @@ fn ui(name: &str, mime: &'static str) -> impl IntoResponse {
 fn embedded(name: &str) -> &'static str {
     match name {
         "app.js" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/app.js")),
+        "icon.svg" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/icon.svg")),
         "style.css" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/style.css")),
         _ => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/index.html")),
     }
@@ -163,6 +164,10 @@ async fn app_js() -> impl IntoResponse {
 
 async fn style_css() -> impl IntoResponse {
     ui("style.css", "text/css; charset=utf-8")
+}
+
+async fn icon() -> impl IntoResponse {
+    ui("icon.svg", "image/svg+xml")
 }
 
 async fn state(State(app): Shared) -> Json<Snapshot> {
@@ -248,13 +253,13 @@ async fn simulate(
     Ok(Json(inner.snapshot()))
 }
 
-/// The tool workspace: `HARNESS_ROOT`, else the daemon's cwd. Shell can be
-/// disabled with `HARNESS_ALLOW_SHELL=0`.
+/// The tool workspace: `SIM_HARN_ROOT`, else the daemon's cwd. Shell can be
+/// disabled with `SIM_HARN_ALLOW_SHELL=0`.
 fn workspace_router() -> ToolRouter {
-    let root = std::env::var_os("HARNESS_ROOT")
+    let root = std::env::var_os("SIM_HARN_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().expect("current dir"));
-    let allow_shell = std::env::var("HARNESS_ALLOW_SHELL")
+    let allow_shell = std::env::var("SIM_HARN_ALLOW_SHELL")
         .map(|v| v != "0")
         .unwrap_or(true);
     ToolRouter::new(&root)
@@ -308,7 +313,7 @@ struct TraceBody {
 }
 
 fn eval_history_path(root: &std::path::Path) -> std::path::PathBuf {
-    root.join(".harness").join("evals").join("history.jsonl")
+    root.join(".sim_harn").join("evals").join("history.jsonl")
 }
 
 fn eval_reports(root: &std::path::Path) -> Vec<EvalReport> {
@@ -375,7 +380,7 @@ async fn eval_run(State(app): Shared) -> Result<Json<EvalReport>, (StatusCode, S
 
 async fn trace_list(State(app): Shared) -> Json<Vec<TraceInfo>> {
     let root = app.lock().await.router.root().to_path_buf();
-    let dir = root.join(".harness").join("traces");
+    let dir = root.join(".sim_harn").join("traces");
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -417,7 +422,7 @@ async fn trace_get(
     }
     let root = app.lock().await.router.root().to_path_buf();
     let path = root
-        .join(".harness")
+        .join(".sim_harn")
         .join("traces")
         .join(format!("{id}.jsonl"));
     let text = std::fs::read_to_string(&path)
@@ -566,7 +571,7 @@ fn demo_agents() -> Vec<Box<dyn Policy>> {
                     Step::Call {
                         name: "write_file".into(),
                         args: json!({
-                            "path": "target/harness-demo.txt",
+                            "path": "target/sim_harn-demo.txt",
                             "content": "written by the demo agent; its verification ran right after\n"
                         }),
                     },
@@ -706,13 +711,13 @@ async fn reset(State(app): Shared) -> Json<Snapshot> {
     Json(inner.snapshot())
 }
 
-#[tokio::main]
-async fn main() {
-    let app = Arc::new(Mutex::new(Inner::seeded()));
-    let router = Router::new()
+fn app() -> Router {
+    let app_state = Arc::new(Mutex::new(Inner::seeded()));
+    Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
+        .route("/icon.svg", get(icon))
         .route("/api/state", get(state))
         .route("/api/events", post(add_event))
         .route("/api/config", patch(patch_config))
@@ -725,21 +730,172 @@ async fn main() {
         .route("/api/eval/run", post(eval_run))
         .route("/api/traces", get(trace_list))
         .route("/api/traces/{id}", get(trace_get))
-        .route("/api/run", post(run_loop))
         .route("/api/sandbox", get(sandbox_state))
         .route("/api/sandbox/exec", post(sandbox_exec))
         .route("/api/sandbox/snapshot", post(sandbox_snapshot))
         .route("/api/sandbox/restore", post(sandbox_restore))
         .route("/api/sandbox/drop", post(sandbox_drop))
         .route("/api/sandbox/cleanup", post(sandbox_cleanup))
-        .with_state(app);
+        .route("/api/run", post(run_loop))
+        .with_state(app_state)
+}
 
-    let port: u16 = std::env::var("HARNESS_PORT")
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str).unwrap_or("serve") {
+        "serve" => {
+            if let Err(error) = serve().await {
+                eprintln!("sim_harn: {error}");
+                std::process::exit(1);
+            }
+        }
+        "desktop" => {
+            if let Err(error) = desktop().await {
+                eprintln!("sim_harn: {error}");
+                std::process::exit(1);
+            }
+        }
+        "-V" | "--version" => println!("sim_harn {}", env!("CARGO_PKG_VERSION")),
+        "-h" | "--help" | "help" => help(),
+        other => {
+            eprintln!("unknown command `{other}`\n");
+            help();
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn serve() -> std::io::Result<()> {
+    let port: u16 = std::env::var("SIM_HARN_PORT")
         .ok()
-        .and_then(|p| p.parse().ok())
+        .and_then(|value| value.parse().ok())
         .unwrap_or(7411);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    println!("harnessd listening on http://{addr}");
-    axum::serve(listener, router).await.expect("serve");
+    let listener = bind(port).await?;
+    let addr = listener.local_addr()?;
+    println!("sim_harn listening on http://{addr}");
+    axum::serve(listener, app()).await
+}
+
+/// Serve on an ephemeral port and put it in a window. With a Chromium-family
+/// browser that means a real app window (own profile, `--app`); otherwise the
+/// default browser opens and the server waits for Ctrl+C.
+async fn desktop() -> std::io::Result<()> {
+    let listener = bind(0).await?;
+    let addr = listener.local_addr()?;
+    let url = format!("http://{addr}");
+    println!("sim_harn desktop: {url}");
+
+    let launched = open_browser(&url);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app()).await;
+    });
+
+    match launched {
+        Launched::Tracked(mut child) => {
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+        }
+        Launched::Opened | Launched::Failed => {
+            println!("Ctrl+C stops the server.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    server.abort();
+    Ok(())
+}
+
+async fn bind(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await
+}
+
+enum Launched {
+    /// The browser process is the window; its exit ends the app.
+    Tracked(std::process::Child),
+    /// A launcher handed off to a browser we cannot track.
+    Opened,
+    Failed,
+}
+
+fn open_browser(url: &str) -> Launched {
+    if let Ok(custom) = std::env::var("SIM_HARN_BROWSER") {
+        if let Some(child) = try_spawn(&custom, &[url.to_string()]) {
+            return Launched::Tracked(child);
+        }
+    }
+
+    let profile = data_home().join("sim_harn").join("profile");
+    let _ = std::fs::create_dir_all(&profile);
+    for name in [
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+        "brave",
+        "brave-browser",
+        "microsoft-edge-stable",
+        "vivaldi-stable",
+    ] {
+        if which(name).is_none() {
+            continue;
+        }
+        let args = vec![
+            format!("--app={url}"),
+            "--class=sim_harn".to_string(),
+            format!("--user-data-dir={}", profile.display()),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--window-size=1440,960".to_string(),
+        ];
+        if let Some(child) = try_spawn(name, &args) {
+            return Launched::Tracked(child);
+        }
+    }
+
+    for launcher in ["firefox", "xdg-open"] {
+        if which(launcher).is_none() {
+            continue;
+        }
+        if let Some(mut child) = try_spawn(launcher, &[url.to_string()]) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Launched::Opened;
+        }
+    }
+    Launched::Failed
+}
+
+fn try_spawn(program: &str, args: &[String]) -> Option<std::process::Child> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn which(program: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn data_home() -> std::path::PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+}
+
+fn help() {
+    println!(
+        "sim_harn {} — coding-agent harness\n\nUSAGE\n  sim_harn [serve]      daemon on http://127.0.0.1:7411\n  sim_harn desktop      serve on an ephemeral port and open the app window\n  sim_harn --version\n\nENV\n  SIM_HARN_PORT         serve port (default 7411)\n  SIM_HARN_ROOT         tool workspace (default cwd)\n  SIM_HARN_BROWSER      browser command for desktop mode\n  SIM_HARN_SANDBOX_NET=1  allow network inside the sandbox\n  SIM_HARN_ALLOW_SHELL=0  disable the shell tool",
+        env!("CARGO_PKG_VERSION")
+    );
 }

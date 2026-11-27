@@ -420,7 +420,7 @@ impl Router {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         let root = root.into().canonicalize()?;
         let mut config = harness_sandbox::Config::new(root.clone());
-        config.network = std::env::var("HARNESS_SANDBOX_NET")
+        config.network = std::env::var("SIM_HARN_SANDBOX_NET")
             .map(|v| v == "1")
             .unwrap_or(false);
         let sandbox = Sandbox::new(config)?;

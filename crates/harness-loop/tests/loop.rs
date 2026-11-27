@@ -412,7 +412,7 @@ fn traces_capture_prompts_diffs_and_outcomes() {
     let id = report.trace_id.clone().expect("trace id");
     let path = temp
         .0
-        .join(".harness")
+        .join(".sim_harn")
         .join("traces")
         .join(format!("{id}.jsonl"));
     let trace = std::fs::read_to_string(&path).expect("trace file");

@@ -6,4 +6,4 @@ node_modules/
 
 # unrelated local demo, not part of the harness
 /index.html
-.harness/
+.sim_harn/

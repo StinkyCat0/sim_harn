@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "harnessd"
+name = "sim_harn"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,5 +17,5 @@ harness-guard = { path = "../harness-guard" }
 harness-eval = { path = "../harness-eval" }
 serde_json.workspace = true
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 serde.workspace = true

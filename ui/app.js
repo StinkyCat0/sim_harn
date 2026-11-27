@@ -66,6 +66,7 @@ function render() {
   const { config, plan, events } = d;
 
   $("model").textContent = config.model;
+  $("foot-host").textContent = location.host;
   const ratio = plan.budget ? plan.used / plan.budget : 0;
   $("fill").style.width = Math.min(100, ratio * 100) + "%";
   $("fill").className = "fill" + (plan.overBudget ? " bad" : ratio > 0.9 ? " warn" : "");
