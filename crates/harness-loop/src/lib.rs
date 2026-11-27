@@ -1,0 +1,503 @@
+//! Control loop: observe -> decide -> act -> feed back, with budgets.
+//!
+//! The policy is the model seam. `ScriptedPolicy` is deterministic and exists
+//! for tests and demos; a provider policy implements the same trait, receiving
+//! the compiled prompt and the transcript.
+//!
+//! Every turn assembles context through `harness-context` (so compaction and
+//! budget pressure are real), and every tool call goes through
+//! `harness-tools` (so the sandbox applies).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use harness_context::{compile, next_compaction, token};
+use harness_core::{Config as ContextConfig, Event, LoggedEvent, Seq};
+use harness_tools::parse::{Format, ParsedCall};
+use harness_tools::{catalog, Router, ToolSpec};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Completed,
+    MaxTurns,
+    MaxToolCalls,
+    TokenBudget,
+    Timeout,
+    Stall,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Assistant message with no tool call; the loop continues.
+    Say(String),
+    Call { name: String, args: Value },
+    Delegate { agent: String, task: String },
+    /// Terminal answer.
+    Finish(String),
+}
+
+/// Everything a policy may look at. `prompt` is the assembled context, so a
+/// provider policy can send it verbatim.
+pub struct PolicyContext<'a> {
+    pub agent: &'a str,
+    pub task: &'a str,
+    pub turn: u32,
+    pub prompt: &'a str,
+    pub remaining_tokens: u32,
+    pub history: &'a [StepRecord],
+    pub tools: &'a [ToolSpec],
+}
+
+pub trait Policy: Send {
+    fn name(&self) -> &str;
+    fn next(&mut self, ctx: &PolicyContext) -> Step;
+}
+
+/// Deterministic policy: replays steps, then finishes.
+pub struct ScriptedPolicy {
+    name: String,
+    steps: VecDeque<Step>,
+    closing: String,
+}
+
+impl ScriptedPolicy {
+    pub fn new(name: &str, steps: Vec<Step>) -> Self {
+        Self {
+            name: name.to_string(),
+            steps: steps.into(),
+            closing: "script exhausted".into(),
+        }
+    }
+
+    pub fn closing(mut self, text: &str) -> Self {
+        self.closing = text.to_string();
+        self
+    }
+}
+
+impl Policy for ScriptedPolicy {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn next(&mut self, _ctx: &PolicyContext) -> Step {
+        self.steps
+            .pop_front()
+            .unwrap_or_else(|| Step::Finish(self.closing.clone()))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRecord {
+    pub turn: u32,
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+    pub ok: bool,
+    pub tokens: u32,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubRun {
+    pub agent: String,
+    pub task: String,
+    pub status: Status,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub tokens: u32,
+    pub summary: String,
+    pub duration_ms: u64,
+    pub children: Vec<SubRun>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    pub agent: String,
+    pub task: String,
+    pub status: Status,
+    pub reason: String,
+    pub turns: u32,
+    pub tool_calls: u32,
+    /// Context tokens in the final assembled plan.
+    pub tokens: u32,
+    /// Estimated tokens of everything appended to the transcript.
+    pub total_tokens: u32,
+    pub duration_ms: u64,
+    pub final_text: Option<String>,
+    pub steps: Vec<StepRecord>,
+    pub children: Vec<SubRun>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub max_turns: u32,
+    pub max_tool_calls: u32,
+    pub max_context_tokens: u32,
+    pub max_total_tokens: u32,
+    pub max_seconds: u64,
+    pub stall_after: u32,
+    pub max_depth: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_turns: 12,
+            max_tool_calls: 24,
+            max_context_tokens: 8192,
+            max_total_tokens: 120_000,
+            max_seconds: 120,
+            stall_after: 3,
+            max_depth: 2,
+        }
+    }
+}
+
+pub struct Runner {
+    router: Arc<Router>,
+    limits: Limits,
+    agents: BTreeMap<String, Box<dyn Policy>>,
+}
+
+impl Runner {
+    pub fn new(router: Arc<Router>) -> Self {
+        Self {
+            router,
+            limits: Limits::default(),
+            agents: BTreeMap::new(),
+        }
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn agent(mut self, policy: Box<dyn Policy>) -> Self {
+        self.agents.insert(policy.name().to_string(), policy);
+        self
+    }
+
+    pub fn run(&mut self, lead: &str, task: &str) -> RunReport {
+        self.run_agent(lead, task, 0)
+    }
+
+    fn run_agent(&mut self, name: &str, task: &str, depth: u32) -> RunReport {
+        let started = Instant::now();
+        let Some(mut policy) = self.agents.remove(name) else {
+            return error_report(name, task, format!("unknown agent `{name}`"));
+        };
+
+        let context = context_config(name, task, self.limits.max_context_tokens);
+        let mut log = Log::new();
+        log.push(Event::User { text: task.to_string() });
+
+        let mut records: Vec<StepRecord> = Vec::new();
+        let mut children: Vec<SubRun> = Vec::new();
+        let status;
+        let reason;
+        let mut final_text: Option<String> = None;
+        let mut turns = 0u32;
+        let mut calls = 0u32;
+        let mut total_tokens = 0u32;
+        let mut last_call = String::new();
+        let mut repeats = 0u32;
+
+        loop {
+            if turns >= self.limits.max_turns {
+                reason = format!("stopped after {} turns", self.limits.max_turns);
+                status = Status::MaxTurns;
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(self.limits.max_seconds) {
+                reason = format!("stopped after {}s", self.limits.max_seconds);
+                status = Status::Timeout;
+                break;
+            }
+            if total_tokens > self.limits.max_total_tokens {
+                reason = format!("token ceiling {} reached", self.limits.max_total_tokens);
+                status = Status::TokenBudget;
+                break;
+            }
+
+            // Observe: assemble (and compact if needed) before deciding.
+            let mut plan = compile(&log.events, &context);
+            if plan.used > plan.effective {
+                for _ in 0..8 {
+                    let Some(record) = next_compaction(&log.events, &context) else {
+                        break;
+                    };
+                    log.push(record);
+                    plan = compile(&log.events, &context);
+                    if plan.used <= plan.effective {
+                        break;
+                    }
+                }
+            }
+            if plan.used > plan.effective {
+                reason = format!(
+                    "context {} exceeds the {} window",
+                    plan.used, plan.effective
+                );
+                status = Status::TokenBudget;
+                break;
+            }
+
+            turns += 1;
+            let step = {
+                let ctx = PolicyContext {
+                    agent: name,
+                    task,
+                    turn: turns,
+                    prompt: &plan.prompt,
+                    remaining_tokens: plan.effective.saturating_sub(plan.used),
+                    history: &records,
+                    tools: catalog(),
+                };
+                policy.next(&ctx)
+            };
+
+            match step {
+                Step::Say(text) => {
+                    total_tokens += token::count(&text);
+                    log.push(Event::Assistant { text: text.clone() });
+                    records.push(StepRecord {
+                        turn: turns,
+                        kind: "assistant".into(),
+                        label: name.to_string(),
+                        detail: cap(&text, 4000),
+                        ok: true,
+                        tokens: token::count(&text),
+                        duration_ms: 0,
+                    });
+                }
+                Step::Finish(text) => {
+                    total_tokens += token::count(&text);
+                    log.push(Event::Assistant { text: text.clone() });
+                    records.push(StepRecord {
+                        turn: turns,
+                        kind: "finish".into(),
+                        label: name.to_string(),
+                        detail: cap(&text, 4000),
+                        ok: true,
+                        tokens: token::count(&text),
+                        duration_ms: 0,
+                    });
+                    final_text = Some(text);
+                    status = Status::Completed;
+                    reason = format!("finished in {turns} turns");
+                    break;
+                }
+                Step::Call { name: tool, args } => {
+                    let key = format!("{tool}:{args}");
+                    if key == last_call {
+                        repeats += 1;
+                    } else {
+                        last_call = key;
+                        repeats = 1;
+                    }
+                    if repeats >= self.limits.stall_after.max(2) {
+                        reason = format!(
+                            "`{tool}` repeated {repeats} times with identical arguments"
+                        );
+                        status = Status::Stall;
+                        break;
+                    }
+                    if calls >= self.limits.max_tool_calls {
+                        reason = format!("tool-call ceiling {} reached", self.limits.max_tool_calls);
+                        status = Status::MaxToolCalls;
+                        break;
+                    }
+                    calls += 1;
+
+                    let input = serde_json::to_string(&args).unwrap_or_default();
+                    log.push(Event::ToolCall {
+                        name: tool.clone(),
+                        input: input.clone(),
+                    });
+                    total_tokens += token::count(&input);
+
+                    let call = ParsedCall {
+                        id: Some(format!("call_{calls}")),
+                        name: tool.clone(),
+                        args,
+                        format: Format::Inline,
+                    };
+                    let outcome = self.router.dispatch(&call);
+                    let output = if outcome.ok {
+                        outcome.output.clone()
+                    } else {
+                        outcome
+                            .error
+                            .as_ref()
+                            .map(|error| error.message())
+                            .unwrap_or_default()
+                    };
+                    log.push(Event::ToolResult {
+                        name: tool.clone(),
+                        text: output.clone(),
+                    });
+                    total_tokens += token::count(&output);
+                    records.push(StepRecord {
+                        turn: turns,
+                        kind: "tool".into(),
+                        label: tool.clone(),
+                        detail: cap(&output, 4000),
+                        ok: outcome.ok,
+                        tokens: token::count(&output),
+                        duration_ms: outcome.duration_us / 1000,
+                    });
+                }
+                Step::Delegate {
+                    agent: target,
+                    task: sub_task,
+                } => {
+                    if depth + 1 > self.limits.max_depth {
+                        records.push(StepRecord {
+                            turn: turns,
+                            kind: "delegate".into(),
+                            label: target.clone(),
+                            detail: format!("refused: max delegation depth {}", self.limits.max_depth),
+                            ok: false,
+                            tokens: 0,
+                            duration_ms: 0,
+                        });
+                        continue;
+                    }
+                    if !self.agents.contains_key(&target) {
+                        records.push(StepRecord {
+                            turn: turns,
+                            kind: "delegate".into(),
+                            label: target.clone(),
+                            detail: "refused: unknown agent".into(),
+                            ok: false,
+                            tokens: 0,
+                            duration_ms: 0,
+                        });
+                        continue;
+                    }
+
+                    let child = self.run_agent(&target, &sub_task, depth + 1);
+                    let summary = child
+                        .final_text
+                        .clone()
+                        .unwrap_or_else(|| child.reason.clone());
+                    children.push(SubRun {
+                        agent: target.clone(),
+                        task: sub_task.clone(),
+                        status: child.status.clone(),
+                        turns: child.turns,
+                        tool_calls: child.tool_calls,
+                        tokens: child.tokens,
+                        summary: summary.clone(),
+                        duration_ms: child.duration_ms,
+                        children: child.children.clone(),
+                    });
+                    log.push(Event::ToolResult {
+                        name: format!("delegate:{target}"),
+                        text: summary.clone(),
+                    });
+                    total_tokens += token::count(&summary);
+                    records.push(StepRecord {
+                        turn: turns,
+                        kind: "delegate".into(),
+                        label: target.clone(),
+                        detail: cap(&summary, 4000),
+                        ok: child.status == Status::Completed,
+                        tokens: child.tokens,
+                        duration_ms: child.duration_ms,
+                    });
+                }
+            }
+        }
+
+        self.agents.insert(name.to_string(), policy);
+        let final_plan = compile(&log.events, &context);
+        RunReport {
+            agent: name.to_string(),
+            task: task.to_string(),
+            status,
+            reason,
+            turns,
+            tool_calls: calls,
+            tokens: final_plan.used,
+            total_tokens,
+            duration_ms: started.elapsed().as_millis() as u64,
+            final_text,
+            steps: records,
+            children,
+        }
+    }
+}
+
+struct Log {
+    events: Vec<LoggedEvent>,
+    next: Seq,
+}
+
+impl Log {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            next: 1,
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        let seq = self.next;
+        self.next += 1;
+        self.events.push(LoggedEvent {
+            seq,
+            at: 0,
+            event,
+        });
+    }
+}
+
+fn context_config(agent: &str, task: &str, window: u32) -> ContextConfig {
+    let mut config = ContextConfig::default();
+    config.model = "policy".into();
+    config.budget_tokens = window;
+    config.reserve_tokens = 256;
+    config.system_prompt = format!(
+        "You are the `{agent}` agent in a harness. Use the available tools, verify before claiming, and finish with a short report."
+    );
+    config.task = task.to_string();
+    config
+}
+
+fn error_report(agent: &str, task: &str, reason: String) -> RunReport {
+    RunReport {
+        agent: agent.to_string(),
+        task: task.to_string(),
+        status: Status::Error,
+        reason,
+        turns: 0,
+        tool_calls: 0,
+        tokens: 0,
+        total_tokens: 0,
+        duration_ms: 0,
+        final_text: None,
+        steps: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn cap(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}

@@ -184,10 +184,23 @@ dependencies = [
  "axum",
  "harness-context",
  "harness-core",
+ "harness-loop",
  "harness-sandbox",
  "harness-tools",
  "serde",
+ "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "harness-loop"
+version = "0.1.0"
+dependencies = [
+ "harness-context",
+ "harness-core",
+ "harness-tools",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
