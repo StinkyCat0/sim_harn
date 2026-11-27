@@ -34,6 +34,10 @@ pub struct Config {
     pub max_snapshot_mb: u64,
     /// Extra read-only host paths, bound at the same path.
     pub ro_binds: Vec<PathBuf>,
+    /// Mount the host toolchain: `~/.cargo` writable (registry locks, build
+    /// caches) and `~/.rustup` read-only. Without it, verifiers cannot run
+    /// `cargo` inside the sandbox.
+    pub toolchain: bool,
 }
 
 impl Config {
@@ -49,6 +53,7 @@ impl Config {
             max_workspace_mb: 256,
             max_snapshot_mb: 128,
             ro_binds: vec![PathBuf::from("/etc")],
+            toolchain: true,
         }
     }
 }
@@ -281,6 +286,12 @@ impl Sandbox {
                         cmd.arg("--ro-bind").arg(link).arg(link);
                     }
                 }
+                if let Some((cargo, rustup)) = self.toolchain_paths() {
+                    cmd.arg("--bind").arg(&cargo).arg(&cargo);
+                    if rustup.exists() {
+                        cmd.arg("--ro-bind").arg(&rustup).arg(&rustup);
+                    }
+                }
                 cmd.arg("--proc")
                     .arg("/proc")
                     .arg("--dev")
@@ -299,8 +310,16 @@ impl Sandbox {
                 cmd.arg("--clearenv")
                     .arg("--setenv")
                     .arg("PATH")
-                    .arg("/usr/bin:/bin")
-                    .arg("--setenv")
+                    .arg(self.path_env());
+                if let Some((cargo, rustup)) = self.toolchain_paths() {
+                    cmd.arg("--setenv")
+                        .arg("CARGO_HOME")
+                        .arg(&cargo)
+                        .arg("--setenv")
+                        .arg("RUSTUP_HOME")
+                        .arg(&rustup);
+                }
+                cmd.arg("--setenv")
                     .arg("HOME")
                     .arg("/tmp")
                     .arg("--setenv")
@@ -319,7 +338,7 @@ impl Sandbox {
                 let mut cmd = std::process::Command::new("/bin/sh");
                 cmd.current_dir(cwd)
                     .env_clear()
-                    .env("PATH", "/usr/bin:/bin")
+                    .env("PATH", self.path_env())
                     .env("HOME", "/tmp")
                     .env("TERM", "dumb")
                     .env("HARNESS", "1");
@@ -337,6 +356,22 @@ impl Sandbox {
         );
         cmd.arg("-c").arg(script).arg("harness").arg(command);
         cmd
+    }
+
+    fn toolchain_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        if !self.cfg.toolchain {
+            return None;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let cargo = home.join(".cargo");
+        cargo.is_dir().then(|| (cargo, home.join(".rustup")))
+    }
+
+    fn path_env(&self) -> String {
+        match self.toolchain_paths() {
+            Some((cargo, _)) => format!("{}/bin:/usr/bin:/bin", cargo.display()),
+            None => "/usr/bin:/bin".into(),
+        }
     }
 
     fn setup_error(&self, command: &str, message: &str) -> Exec {

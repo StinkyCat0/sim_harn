@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use harness_guard::Guardrails;
 use harness_loop::{Limits, Policy, PolicyContext, Runner, ScriptedPolicy, Status, Step};
 use harness_tools::Router;
 use serde_json::json;
@@ -271,4 +272,124 @@ fn unknown_lead_is_an_error_report() {
     let report = runner.run("nobody", "task");
     assert_eq!(report.status, Status::Error);
     assert!(report.reason.contains("unknown agent"));
+}
+
+#[test]
+fn guarded_commands_never_execute_and_the_run_continues() {
+    let temp = Temp::new();
+    let mut runner = Runner::new(temp.router()).agent(Box::new(ScriptedPolicy::new(
+        "lead",
+        vec![
+            Step::Call {
+                name: "shell".into(),
+                args: json!({"command": "rm -rf /"}),
+            },
+            Step::Finish("refused".into()),
+        ],
+    )));
+
+    let report = runner.run("lead", "try to break the host");
+    assert_eq!(report.status, Status::Completed);
+    assert_eq!(report.blocked, 1);
+    assert_eq!(report.tool_calls, 0, "a blocked call must not execute");
+    let step = report.steps.iter().find(|s| s.kind == "guard").unwrap();
+    assert!(!step.ok);
+    assert!(step.detail.contains("filesystem root"), "{}", step.detail);
+}
+
+#[test]
+fn an_approval_grant_unblocks_a_soft_command() {
+    let temp = Temp::new();
+    let mut runner = Runner::new(temp.router())
+        .guards(Guardrails {
+            approved: vec!["rm".into()],
+            allow_destructive: false,
+        })
+        .agent(Box::new(ScriptedPolicy::new(
+            "lead",
+            vec![
+                Step::Call {
+                    name: "shell".into(),
+                    args: json!({"command": "rm -rf target"}),
+                },
+                Step::Finish("ran it".into()),
+            ],
+        )));
+
+    let report = runner.run("lead", "clean the build dir");
+    assert_eq!(report.blocked, 0);
+    assert_eq!(report.tool_calls, 1);
+    assert!(report.steps.iter().any(|s| s.kind == "tool" && s.ok));
+}
+
+#[test]
+fn verifiers_run_after_a_mutation_and_feed_back() {
+    let temp = Temp::new();
+    let mut runner = Runner::new(temp.router())
+        .verifiers(vec!["printf verified".into()])
+        .agent(Box::new(ScriptedPolicy::new(
+            "lead",
+            vec![
+                Step::Call {
+                    name: "write_file".into(),
+                    args: json!({"path": "target/note.txt", "content": "x"}),
+                },
+                Step::Finish("done".into()),
+            ],
+        )));
+
+    let report = runner.run("lead", "write a note");
+    assert_eq!(report.status, Status::Completed);
+    assert_eq!(report.verifications.len(), 1);
+    assert!(report.verifications[0].ok, "{:?}", report.verifications[0]);
+    assert!(report.verifications[0].output.contains("verified"));
+    let step = report.steps.iter().find(|s| s.kind == "verify").unwrap();
+    assert!(step.ok);
+}
+
+#[test]
+fn failing_verifiers_are_reported_but_not_fatal() {
+    let temp = Temp::new();
+    let mut runner = Runner::new(temp.router())
+        .verifiers(vec!["exit 2".into()])
+        .agent(Box::new(ScriptedPolicy::new(
+            "lead",
+            vec![
+                Step::Call {
+                    name: "write_file".into(),
+                    args: json!({"path": "target/note.txt", "content": "x"}),
+                },
+                Step::Finish("done anyway".into()),
+            ],
+        )));
+
+    let report = runner.run("lead", "write and verify");
+    assert_eq!(report.status, Status::Completed);
+    assert!(!report.verifications[0].ok);
+    assert_eq!(report.verifications[0].exit, Some(2));
+    assert!(!report.steps.iter().find(|s| s.kind == "verify").unwrap().ok);
+}
+
+#[test]
+fn prompts_are_redacted_before_the_policy_sees_them() {
+    struct Capture(Arc<Mutex<String>>);
+    impl Policy for Capture {
+        fn name(&self) -> &str {
+            "lead"
+        }
+        fn next(&mut self, ctx: &PolicyContext) -> Step {
+            *self.0.lock().unwrap() = ctx.prompt.to_string();
+            Step::Finish("done".into())
+        }
+    }
+
+    let temp = Temp::new();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let mut runner = Runner::new(temp.router()).agent(Box::new(Capture(seen.clone())));
+    let report = runner.run("lead", "use key sk-abcdefghijklmnopqrstuvwx now");
+
+    assert!(report.redactions >= 1, "{}", report.redactions);
+    let prompt = seen.lock().unwrap().clone();
+    assert!(!prompt.contains("sk-abcdefghijklmnopqrstuvwx"), "{prompt}");
+    assert!(prompt.contains("[redacted key]"));
 }

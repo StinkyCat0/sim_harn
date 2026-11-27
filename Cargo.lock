@@ -207,6 +207,7 @@ version = "0.1.0"
 dependencies = [
  "harness-context",
  "harness-core",
+ "harness-guard",
  "harness-tools",
  "serde",
  "serde_json",

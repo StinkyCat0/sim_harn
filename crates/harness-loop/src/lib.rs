@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_context::{compile, next_compaction, token};
+use harness_guard::{check_call, redact, Guardrails, Verdict};
 use harness_core::{Config as ContextConfig, Event, LoggedEvent, Seq};
 use harness_tools::parse::{Format, ParsedCall};
 use harness_tools::{catalog, Router, ToolSpec};
@@ -121,6 +122,16 @@ pub struct SubRun {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Verification {
+    pub command: String,
+    pub ok: bool,
+    pub exit: Option<i32>,
+    pub duration_ms: u64,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunReport {
     pub agent: String,
     pub task: String,
@@ -136,6 +147,9 @@ pub struct RunReport {
     pub final_text: Option<String>,
     pub steps: Vec<StepRecord>,
     pub children: Vec<SubRun>,
+    pub blocked: u32,
+    pub redactions: u32,
+    pub verifications: Vec<Verification>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -167,6 +181,8 @@ impl Default for Limits {
 pub struct Runner {
     router: Arc<Router>,
     limits: Limits,
+    guards: Guardrails,
+    verifiers: Vec<String>,
     agents: BTreeMap<String, Box<dyn Policy>>,
 }
 
@@ -175,8 +191,20 @@ impl Runner {
         Self {
             router,
             limits: Limits::default(),
+            guards: Guardrails::default(),
+            verifiers: Vec::new(),
             agents: BTreeMap::new(),
         }
+    }
+
+    pub fn guards(mut self, guards: Guardrails) -> Self {
+        self.guards = guards;
+        self
+    }
+
+    pub fn verifiers(mut self, verifiers: Vec<String>) -> Self {
+        self.verifiers = verifiers;
+        self
     }
 
     pub fn limits(mut self, limits: Limits) -> Self {
@@ -213,6 +241,9 @@ impl Runner {
         let mut total_tokens = 0u32;
         let mut last_call = String::new();
         let mut repeats = 0u32;
+        let mut blocked = 0u32;
+        let mut redactions = 0u32;
+        let mut verifications: Vec<Verification> = Vec::new();
 
         loop {
             if turns >= self.limits.max_turns {
@@ -255,12 +286,14 @@ impl Runner {
             }
 
             turns += 1;
+            let (prompt, redacted) = redact(&plan.prompt);
+            redactions += redacted as u32;
             let step = {
                 let ctx = PolicyContext {
                     agent: name,
                     task,
                     turn: turns,
-                    prompt: &plan.prompt,
+                    prompt: &prompt,
                     remaining_tokens: plan.effective.saturating_sub(plan.used),
                     history: &records,
                     tools: catalog(),
@@ -319,9 +352,34 @@ impl Runner {
                         status = Status::MaxToolCalls;
                         break;
                     }
+                    let input = serde_json::to_string(&args).unwrap_or_default();
+                    if let Verdict::Deny { reason } | Verdict::Approve { reason } =
+                        check_call(&tool, &args, &self.guards)
+                    {
+                        let text = format!("blocked: {reason}");
+                        log.push(Event::ToolCall {
+                            name: tool.clone(),
+                            input: input.clone(),
+                        });
+                        log.push(Event::ToolResult {
+                            name: tool.clone(),
+                            text: text.clone(),
+                        });
+                        total_tokens += token::count(&input) + token::count(&text);
+                        records.push(StepRecord {
+                            turn: turns,
+                            kind: "guard".into(),
+                            label: tool.clone(),
+                            detail: text.clone(),
+                            ok: false,
+                            tokens: token::count(&text),
+                            duration_ms: 0,
+                        });
+                        blocked += 1;
+                        continue;
+                    }
                     calls += 1;
 
-                    let input = serde_json::to_string(&args).unwrap_or_default();
                     log.push(Event::ToolCall {
                         name: tool.clone(),
                         input: input.clone(),
@@ -358,6 +416,51 @@ impl Runner {
                         tokens: token::count(&output),
                         duration_ms: outcome.duration_us / 1000,
                     });
+
+                    if matches!(tool.as_str(), "write_file" | "edit_file")
+                        && !self.verifiers.is_empty()
+                    {
+                        for command in &self.verifiers {
+                            let exec = self.router.sandbox().run(command);
+                            let mut text = String::new();
+                            if let Some(error) = &exec.error {
+                                text.push_str(error);
+                                text.push('\n');
+                            }
+                            text.push_str(&format!(
+                                "exit={}\n{}{}",
+                                exec.exit
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "signal".into()),
+                                exec.stdout.trim_end(),
+                                exec.stderr.trim_end()
+                            ));
+                            let ok = exec.error.is_none()
+                                && !exec.timed_out
+                                && exec.exit == Some(0);
+                            log.push(Event::ToolResult {
+                                name: format!("verify:{command}"),
+                                text: text.clone(),
+                            });
+                            total_tokens += token::count(&text);
+                            records.push(StepRecord {
+                                turn: turns,
+                                kind: "verify".into(),
+                                label: command.clone(),
+                                detail: cap(&text, 4000),
+                                ok,
+                                tokens: token::count(&text),
+                                duration_ms: exec.duration_ms,
+                            });
+                            verifications.push(Verification {
+                                command: command.clone(),
+                                ok,
+                                exit: exec.exit,
+                                duration_ms: exec.duration_ms,
+                                output: cap(&text, 2000),
+                            });
+                        }
+                    }
                 }
                 Step::Delegate {
                     agent: target,
@@ -438,6 +541,9 @@ impl Runner {
             final_text,
             steps: records,
             children,
+            blocked,
+            redactions,
+            verifications,
         }
     }
 }
@@ -492,6 +598,9 @@ fn error_report(agent: &str, task: &str, reason: String) -> RunReport {
         final_text: None,
         steps: Vec::new(),
         children: Vec::new(),
+        blocked: 0,
+        redactions: 0,
+        verifications: Vec::new(),
     }
 }
 
