@@ -21,8 +21,18 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
+const ROLE = {
+  user: "#6cb2f8",
+  assistant: "#b9c6d4",
+  tool_call: "#93a1b2",
+  tool_result: "#f0a06a",
+  scratchpad: "#6fdba0",
+  memo: "#c39cf5",
+  compact: "#56d4c6",
+};
 
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null };
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [] };
 let patchTimer = null;
 let reqSeq = 0;
 
@@ -491,11 +501,17 @@ const SAMPLE = [
 /* ---------- wiring ---------- */
 
 document.addEventListener("click", async (e) => {
+  const trace = e.target.closest("[data-trace]");
+  if (trace) {
+    await showTrace(trace.dataset.trace);
+    return;
+  }
   const restore = e.target.closest("[data-sb-restore]");
   if (restore) {
     await api("/api/sandbox/restore", { method: "POST", body: JSON.stringify({ id: restore.dataset.sbRestore }) });
     await loadSandbox();
     await loadLoop();
+    await loadEval();
     return;
   }
   const drop = e.target.closest("[data-sb-drop]");
@@ -503,6 +519,7 @@ document.addEventListener("click", async (e) => {
     await api("/api/sandbox/drop", { method: "POST", body: JSON.stringify({ id: drop.dataset.sbDrop }) });
     await loadSandbox();
     await loadLoop();
+    await loadEval();
     return;
   }
   const toggle = e.target.closest("[data-toggle]");

@@ -14,6 +14,7 @@ use axum::{Json, Router};
 use harness_context::{compile, next_compaction, Plan};
 use harness_core::{Config, Event, LoggedEvent};
 use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
+use harness_eval::{run_suite, Report as EvalReport};
 use harness_guard::Guardrails;
 use harness_loop::{Limits, Policy, RunReport, Runner, ScriptedPolicy, Step};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
@@ -272,6 +273,157 @@ struct SandboxView {
 #[derive(Serialize)]
 struct Ack {
     ok: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalSummary {
+    created_at: i64,
+    score: f64,
+    passed: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EvalState {
+    last: Option<EvalReport>,
+    previous: Option<EvalReport>,
+    history: Vec<EvalSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceInfo {
+    id: String,
+    bytes: u64,
+    modified: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceBody {
+    id: String,
+    text: String,
+}
+
+fn eval_history_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(".harness").join("evals").join("history.jsonl")
+}
+
+fn eval_reports(root: &std::path::Path) -> Vec<EvalReport> {
+    let Ok(text) = std::fs::read_to_string(eval_history_path(root)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<EvalReport>(line).ok())
+        .collect()
+}
+
+async fn eval_state(State(app): Shared) -> Result<Json<EvalState>, (StatusCode, String)> {
+    let root = app.lock().await.router.root().to_path_buf();
+    let reports = tokio::task::spawn_blocking(move || eval_reports(&root))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let history = reports
+        .iter()
+        .rev()
+        .take(20)
+        .map(|report| EvalSummary {
+            created_at: report.created_at,
+            score: report.score,
+            passed: report.passed,
+            total: report.total,
+        })
+        .collect();
+    let last = reports.last().cloned();
+    let previous = reports
+        .len()
+        .checked_sub(2)
+        .map(|index| reports[index].clone());
+    Ok(Json(EvalState {
+        last,
+        previous,
+        history,
+    }))
+}
+
+async fn eval_run(State(app): Shared) -> Result<Json<EvalReport>, (StatusCode, String)> {
+    let root = app.lock().await.router.root().to_path_buf();
+    let report = tokio::task::spawn_blocking(move || {
+        let report = run_suite();
+        let path = eval_history_path(&root);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            if let Ok(line) = serde_json::to_string(&report) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        report
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(report))
+}
+
+async fn trace_list(State(app): Shared) -> Json<Vec<TraceInfo>> {
+    let root = app.lock().await.router.root().to_path_buf();
+    let dir = root.join(".harness").join("traces");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            out.push(TraceInfo {
+                id: path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                modified: meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.truncate(50);
+    Json(out)
+}
+
+async fn trace_get(
+    State(app): Shared,
+    Path(id): Path<String>,
+) -> Result<Json<TraceBody>, (StatusCode, String)> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid trace id".into()));
+    }
+    let root = app.lock().await.router.root().to_path_buf();
+    let path = root
+        .join(".harness")
+        .join("traces")
+        .join(format!("{id}.jsonl"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| (StatusCode::NOT_FOUND, format!("trace {id}")))?;
+    let text: String = text.chars().take(512 * 1024).collect();
+    Ok(Json(TraceBody { id, text }))
 }
 
 fn sandbox_error(error: SandboxError) -> (StatusCode, String) {
@@ -569,6 +721,10 @@ async fn main() {
         .route("/api/reset", post(reset))
         .route("/api/route", post(route_calls))
         .route("/api/loop", get(loop_info))
+        .route("/api/eval", get(eval_state))
+        .route("/api/eval/run", post(eval_run))
+        .route("/api/traces", get(trace_list))
+        .route("/api/traces/{id}", get(trace_get))
         .route("/api/run", post(run_loop))
         .route("/api/sandbox", get(sandbox_state))
         .route("/api/sandbox/exec", post(sandbox_exec))
