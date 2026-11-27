@@ -36,6 +36,11 @@
     <div class="pane-head">
       <h2>Event log</h2>
       <span class="dim num" id="ev-meta"></span>
+      <button class="btn ghost small" id="log-collapse" title="collapse the event log ( [ )" aria-label="collapse the event log">⟨</button>
+    </div>
+    <div class="log-rail">
+      <button class="btn ghost rail-btn" id="log-expand" title="show the event log ( [ )" aria-label="show the event log">⟩</button>
+      <span class="rail-label">event log</span>
     </div>
     <ol class="events" id="events"></ol>
   </section>
@@ -87,11 +92,29 @@
       </div>
     </div>
     <div class="tabpane hidden" id="pane-loop">
+      <details class="provider" id="provider-box">
+        <summary><span id="provider-state">model: not configured</span></summary>
+        <div class="prov-row">
+          <select id="pv-kind">
+            <option value="openai">OpenAI-compatible</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+          <input id="pv-base" class="text-input" placeholder="base url" spellcheck="false">
+          <input id="pv-model" class="text-input" placeholder="model" spellcheck="false">
+        </div>
+        <div class="prov-row">
+          <input id="pv-key" class="text-input" type="password" placeholder="api key (saved to ~/.config/sim_harn, mode 600)" autocomplete="off">
+          <button class="btn" id="pv-save">save</button>
+          <button class="btn ghost" id="pv-test">test</button>
+          <span id="pv-status" class="dim num"></span>
+        </div>
+      </details>
       <div class="loop-controls">
         <input id="loop-task" class="text-input" aria-label="task" value="Survey the workspace and report what the tool layer does.">
         <label class="mini">turns<input id="loop-turns" type="number" min="1" max="50" value="12"></label>
         <label class="mini">tokens<input id="loop-tokens" type="number" min="100" max="200000" step="100" value="120000"></label>
         <label class="mini">stall<input id="loop-stall" type="number" min="2" max="10" value="3"></label>
+        <label class="mini"><input type="checkbox" id="loop-model"> model</label>
         <label class="mini"><input type="checkbox" id="loop-verify" checked> verify</label>
         <input id="loop-approve" class="text-input approve" placeholder="approve prefixes, e.g. rm, git push" aria-label="approved command prefixes">
         <button class="btn" id="loop-run">run ↵</button>

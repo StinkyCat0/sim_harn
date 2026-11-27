@@ -21,26 +21,7 @@ const ROLE = {
   memo: "#c39cf5",
   compact: "#56d4c6",
 };
-const ROLE = {
-  user: "#6cb2f8",
-  assistant: "#b9c6d4",
-  tool_call: "#93a1b2",
-  tool_result: "#f0a06a",
-  scratchpad: "#6fdba0",
-  memo: "#c39cf5",
-  compact: "#56d4c6",
-};
-const ROLE = {
-  user: "#6cb2f8",
-  assistant: "#b9c6d4",
-  tool_call: "#93a1b2",
-  tool_result: "#f0a06a",
-  scratchpad: "#6fdba0",
-  memo: "#c39cf5",
-  compact: "#56d4c6",
-};
 
-const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [] };
 const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false, sandbox: null, loop: null, eval: null, traces: [], provider: null, logCollapsed: false };
 let patchTimer = null;
 let reqSeq = 0;
@@ -286,6 +267,72 @@ function renderDiff(cur, prev) {
   );
 }
 
+/* ---------- layout ---------- */
+
+function setLogCollapsed(collapsed) {
+  S.logCollapsed = collapsed;
+  document.querySelector("main").classList.toggle("log-collapsed", collapsed);
+  try {
+    localStorage.setItem("sim_harn:logCollapsed", collapsed ? "1" : "0");
+  } catch {
+    /* private mode */
+  }
+}
+
+/* ---------- provider ---------- */
+
+async function loadProvider() {
+  try {
+    const state = await api("/api/provider");
+    S.provider = state;
+    $("provider-state").textContent = state.configured
+      ? `model: ${state.provider.kind} · ${state.provider.model}`
+      : "model: not configured";
+    if (state.provider) {
+      $("pv-kind").value = state.provider.kind;
+      $("pv-base").value = state.provider.baseUrl;
+      $("pv-model").value = state.provider.model;
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function saveProvider() {
+  const body = {
+    kind: $("pv-kind").value,
+    baseUrl: $("pv-base").value,
+    model: $("pv-model").value,
+    apiKey: $("pv-key").value,
+  };
+  if (!body.apiKey) delete body.apiKey;
+  try {
+    await api("/api/provider", { method: "POST", body: JSON.stringify(body) });
+    $("pv-key").value = "";
+    $("pv-status").textContent = "saved";
+    await loadProvider();
+    try {
+      setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
+    } catch {
+      /* private mode */
+    }
+  } catch (err) {
+    $("pv-status").textContent = String(err);
+  }
+}
+
+async function testProvider() {
+  $("pv-status").textContent = "testing…";
+  try {
+    const result = await api("/api/provider/test", { method: "POST", body: "{}" });
+    $("pv-status").textContent = result.ok
+      ? `ok · ${result.latencyMs} ms · ${result.text}`
+      : `failed: ${result.error}`;
+  } catch (err) {
+    $("pv-status").textContent = String(err);
+  }
+}
+
 /* ---------- eval ---------- */
 
 async function loadEval() {
@@ -343,6 +390,12 @@ async function runEval() {
   try {
     await api("/api/eval/run", { method: "POST", body: "{}" });
     await loadEval();
+    await loadProvider();
+    try {
+      setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
+    } catch {
+      /* private mode */
+    }
   } catch (err) {
     $("eval-summary").textContent = String(err);
   }
@@ -371,6 +424,7 @@ async function runLoop() {
   $("loop-report").innerHTML = `<div class="diff-empty">running…</div>`;
   const body = {
     task: $("loop-task").value,
+    policy: $("loop-model").checked ? "model" : "scripted",
     maxTurns: Number($("loop-turns").value),
     maxTotalTokens: Number($("loop-tokens").value),
     stallAfter: Number($("loop-stall").value),
@@ -642,6 +696,18 @@ document.addEventListener("click", async (e) => {
   }
 });
 
+$("log-collapse").onclick = () => setLogCollapsed(true);
+$("log-expand").onclick = () => setLogCollapsed(false);
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "[" || e.metaKey || e.ctrlKey || e.altKey) return;
+  const target = e.target;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) return;
+  setLogCollapsed(!S.logCollapsed);
+});
+
+$("pv-save").onclick = saveProvider;
+$("pv-test").onclick = testProvider;
+
 $("eval-run").onclick = runEval;
 $("eval-refresh").onclick = loadEval;
 
@@ -699,6 +765,12 @@ async function load() {
     await loadSandbox();
     await loadLoop();
     await loadEval();
+    await loadProvider();
+    try {
+      setLogCollapsed(localStorage.getItem("sim_harn:logCollapsed") === "1");
+    } catch {
+      /* private mode */
+    }
   } catch (err) {
     $("foot-stats").textContent = "daemon unreachable";
     console.error(err);
