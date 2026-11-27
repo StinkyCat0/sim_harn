@@ -150,6 +150,8 @@ pub struct RunReport {
     pub blocked: u32,
     pub redactions: u32,
     pub verifications: Vec<Verification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -228,6 +230,10 @@ impl Runner {
         };
 
         let context = context_config(name, task, self.limits.max_context_tokens);
+        let mut trace = TraceWriter::start(self.router.root(), name);
+        trace.event(serde_json::json!({
+            "type": "start", "agent": name, "task": task, "limits": &self.limits, "ts": now_millis()
+        }));
         let mut log = Log::new();
         log.push(Event::User { text: task.to_string() });
 
@@ -288,6 +294,11 @@ impl Runner {
             turns += 1;
             let (prompt, redacted) = redact(&plan.prompt);
             redactions += redacted as u32;
+            trace.event(serde_json::json!({
+                "type": "context", "agent": name, "turn": turns,
+                "tokens": plan.used, "fingerprint": plan.fingerprint,
+                "redactions": redacted, "prompt": prompt, "ts": now_millis()
+            }));
             let step = {
                 let ctx = PolicyContext {
                     agent: name,
@@ -327,6 +338,9 @@ impl Runner {
                         tokens: token::count(&text),
                         duration_ms: 0,
                     });
+                    trace.event(serde_json::json!({
+                        "type": "finish", "agent": name, "turn": turns, "detail": text, "ts": now_millis()
+                    }));
                     final_text = Some(text);
                     status = Status::Completed;
                     reason = format!("finished in {turns} turns");
@@ -375,6 +389,10 @@ impl Runner {
                             tokens: token::count(&text),
                             duration_ms: 0,
                         });
+                        trace.event(serde_json::json!({
+                            "type": "guard", "agent": name, "turn": turns, "name": tool,
+                            "args": args, "reason": text, "ts": now_millis()
+                        }));
                         blocked += 1;
                         continue;
                     }
@@ -392,6 +410,13 @@ impl Runner {
                         args,
                         format: Format::Inline,
                     };
+                    let target = call.args.get("path").and_then(Value::as_str).map(|p| {
+                        self.router.root().join(p)
+                    });
+                    let before = matches!(tool.as_str(), "write_file" | "edit_file")
+                        .then(|| target.as_ref().and_then(|p| std::fs::read_to_string(p).ok()))
+                        .flatten()
+                        .unwrap_or_default();
                     let outcome = self.router.dispatch(&call);
                     let output = if outcome.ok {
                         outcome.output.clone()
@@ -402,16 +427,34 @@ impl Runner {
                             .map(|error| error.message())
                             .unwrap_or_default()
                     };
+                    let diff = if outcome.ok {
+                        target
+                            .as_ref()
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .map(|after| line_diff(&before, &after))
+                            .filter(|d| !d.is_empty())
+                    } else {
+                        None
+                    };
                     log.push(Event::ToolResult {
                         name: tool.clone(),
                         text: output.clone(),
                     });
                     total_tokens += token::count(&output);
+                    let detail = match &diff {
+                        Some(diff) => format!("{output}\n--- diff ---\n{diff}"),
+                        None => output.clone(),
+                    };
+                    trace.event(serde_json::json!({
+                        "type": "tool", "agent": name, "turn": turns, "name": tool,
+                        "args": call.args, "ok": outcome.ok, "durationMs": outcome.duration_us / 1000,
+                        "output": output, "diff": diff, "ts": now_millis()
+                    }));
                     records.push(StepRecord {
                         turn: turns,
                         kind: "tool".into(),
                         label: tool.clone(),
-                        detail: cap(&output, 4000),
+                        detail: cap(&detail, 4000),
                         ok: outcome.ok,
                         tokens: token::count(&output),
                         duration_ms: outcome.duration_us / 1000,
@@ -452,6 +495,11 @@ impl Runner {
                                 tokens: token::count(&text),
                                 duration_ms: exec.duration_ms,
                             });
+                            trace.event(serde_json::json!({
+                                "type": "verify", "agent": name, "turn": turns,
+                                "command": command, "ok": ok, "exit": exec.exit,
+                                "durationMs": exec.duration_ms, "output": text, "ts": now_millis()
+                            }));
                             verifications.push(Verification {
                                 command: command.clone(),
                                 ok,
@@ -508,6 +556,11 @@ impl Runner {
                         steps: child.steps.clone(),
                         children: child.children.clone(),
                     });
+                    trace.event(serde_json::json!({
+                        "type": "delegate", "agent": name, "turn": turns, "target": target,
+                        "task": sub_task, "status": child.status, "turns": child.turns,
+                        "summary": summary, "ts": now_millis()
+                    }));
                     log.push(Event::ToolResult {
                         name: format!("delegate:{target}"),
                         text: summary.clone(),
@@ -528,6 +581,13 @@ impl Runner {
 
         self.agents.insert(name.to_string(), policy);
         let final_plan = compile(&log.events, &context);
+        trace.event(serde_json::json!({
+            "type": "run", "agent": name, "status": status, "reason": reason,
+            "turns": turns, "toolCalls": calls, "blocked": blocked,
+            "tokens": final_plan.used, "totalTokens": total_tokens,
+            "ts": now_millis()
+        }));
+        let trace_id = trace.id.clone();
         RunReport {
             agent: name.to_string(),
             task: task.to_string(),
@@ -544,8 +604,91 @@ impl Runner {
             blocked,
             redactions,
             verifications,
+            trace_id: Some(trace_id),
         }
     }
+}
+
+/// One JSONL file per run under `.harness/traces`, written as the run happens
+/// so a crash still leaves the prefix.
+struct TraceWriter {
+    file: Option<std::fs::File>,
+    id: String,
+}
+
+impl TraceWriter {
+    fn start(root: &std::path::Path, agent: &str) -> Self {
+        let id = format!("{}-{}-{}", now_millis(), std::process::id(), agent);
+        let dir = root.join(".harness").join("traces");
+        let file = std::fs::create_dir_all(&dir)
+            .ok()
+            .and_then(|_| std::fs::File::create(dir.join(format!("{id}.jsonl"))).ok());
+        Self { file, id }
+    }
+
+    fn event(&mut self, value: serde_json::Value) {
+        use std::io::Write;
+        if let Some(file) = &mut self.file {
+            let _ = writeln!(file, "{value}");
+        }
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Line diff (LCS) capped for large files. Only changed lines are emitted.
+pub fn line_diff(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    if (a.len() + b.len()) > 4000 {
+        return format!("{} lines -> {} lines", a.len(), b.len());
+    }
+    let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            table[i][j] = if a[i] == b[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut out = String::new();
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            out.push('-');
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push('+');
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        out.push('-');
+        out.push_str(a[i]);
+        out.push('\n');
+        i += 1;
+    }
+    while j < b.len() {
+        out.push('+');
+        out.push_str(b[j]);
+        out.push('\n');
+        j += 1;
+    }
+    out
 }
 
 struct Log {
@@ -601,6 +744,7 @@ fn error_report(agent: &str, task: &str, reason: String) -> RunReport {
         blocked: 0,
         redactions: 0,
         verifications: Vec::new(),
+        trace_id: None,
     }
 }
 

@@ -393,3 +393,36 @@ fn prompts_are_redacted_before_the_policy_sees_them() {
     assert!(!prompt.contains("sk-abcdefghijklmnopqrstuvwx"), "{prompt}");
     assert!(prompt.contains("[redacted key]"));
 }
+
+#[test]
+fn traces_capture_prompts_diffs_and_outcomes() {
+    let temp = Temp::new();
+    let mut runner = Runner::new(temp.router()).agent(Box::new(ScriptedPolicy::new(
+        "lead",
+        vec![
+            Step::Call {
+                name: "write_file".into(),
+                args: json!({"path": "target/note.txt", "content": "x"}),
+            },
+            Step::Finish("wrote".into()),
+        ],
+    )));
+
+    let report = runner.run("lead", "write a note");
+    let id = report.trace_id.clone().expect("trace id");
+    let path = temp
+        .0
+        .join(".harness")
+        .join("traces")
+        .join(format!("{id}.jsonl"));
+    let trace = std::fs::read_to_string(&path).expect("trace file");
+    assert!(trace.contains("\"type\":\"start\""), "{trace}");
+    assert!(trace.contains("\"type\":\"context\""));
+    assert!(trace.contains("\"type\":\"tool\""));
+    assert!(trace.contains("+x"), "{trace}");
+    assert!(trace.contains("\"type\":\"run\""));
+
+    let step = report.steps.iter().find(|s| s.kind == "tool").unwrap();
+    assert!(step.detail.contains("--- diff ---"), "{}", step.detail);
+    assert!(step.detail.contains("+x"));
+}
