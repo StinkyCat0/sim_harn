@@ -11,7 +11,7 @@ the agent does not yet reason. See `docs/` for screenshots.
 ## Install (from a clone)
 
 ```sh
-git clone https://github.com/StinkyCat0/sim_harn.git
+git clone https://github.com/StinkyCat0/harness.git
 cd sim_harn
 ./install.sh
 ```
