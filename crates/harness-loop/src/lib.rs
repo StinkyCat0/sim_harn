@@ -9,6 +9,7 @@
 //! `harness-tools` (so the sandbox applies).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ pub enum Status {
     TokenBudget,
     Timeout,
     Stall,
+    Cancelled,
     Error,
 }
 
@@ -154,6 +156,10 @@ pub struct RunReport {
     pub verifications: Vec<Verification>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    /// Full event log for this run, seeded from history when continuing a
+    /// session. Not serialized: the daemon owns it, the UI uses `steps`.
+    #[serde(skip)]
+    pub transcript: Vec<LoggedEvent>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -187,6 +193,8 @@ pub struct Runner {
     limits: Limits,
     guards: Guardrails,
     verifiers: Vec<String>,
+    history: Vec<LoggedEvent>,
+    cancel: Option<Arc<AtomicBool>>,
     agents: BTreeMap<String, Box<dyn Policy>>,
 }
 
@@ -197,8 +205,24 @@ impl Runner {
             limits: Limits::default(),
             guards: Guardrails::default(),
             verifiers: Vec::new(),
+            history: Vec::new(),
+            cancel: None,
             agents: BTreeMap::new(),
         }
+    }
+
+    /// Seed the lead agent with a prior transcript so follow-up prompts see
+    /// the conversation (and any recorded compactions) instead of starting cold.
+    pub fn history(mut self, events: Vec<LoggedEvent>) -> Self {
+        self.history = events;
+        self
+    }
+
+    /// Cooperative cancellation: checked between steps, so it takes effect
+    /// after the in-flight model call or tool returns.
+    pub fn cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
     }
 
     pub fn guards(mut self, guards: Guardrails) -> Self {
@@ -222,10 +246,17 @@ impl Runner {
     }
 
     pub fn run(&mut self, lead: &str, task: &str) -> RunReport {
-        self.run_agent(lead, task, 0)
+        let seed = std::mem::take(&mut self.history);
+        self.run_agent(lead, task, 0, seed)
     }
 
-    fn run_agent(&mut self, name: &str, task: &str, depth: u32) -> RunReport {
+    fn run_agent(
+        &mut self,
+        name: &str,
+        task: &str,
+        depth: u32,
+        seed: Vec<LoggedEvent>,
+    ) -> RunReport {
         let started = Instant::now();
         let Some(mut policy) = self.agents.remove(name) else {
             return error_report(name, task, format!("unknown agent `{name}`"));
@@ -236,7 +267,7 @@ impl Runner {
         trace.event(serde_json::json!({
             "type": "start", "agent": name, "task": task, "limits": &self.limits, "ts": now_millis()
         }));
-        let mut log = Log::new();
+        let mut log = Log::from_events(seed);
         log.push(Event::User { text: task.to_string() });
 
         let mut records: Vec<StepRecord> = Vec::new();
@@ -254,6 +285,16 @@ impl Runner {
         let mut verifications: Vec<Verification> = Vec::new();
 
         loop {
+            if self
+                .cancel
+                .as_ref()
+                .map(|flag| flag.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
+                reason = "cancelled by the caller".into();
+                status = Status::Cancelled;
+                break;
+            }
             if turns >= self.limits.max_turns {
                 reason = format!("stopped after {} turns", self.limits.max_turns);
                 status = Status::MaxTurns;
@@ -550,7 +591,7 @@ impl Runner {
                         continue;
                     }
 
-                    let child = self.run_agent(&target, &sub_task, depth + 1);
+                    let child = self.run_agent(&target, &sub_task, depth + 1, Vec::new());
                     let summary = child
                         .final_text
                         .clone()
@@ -616,6 +657,7 @@ impl Runner {
             redactions,
             verifications,
             trace_id: Some(trace_id),
+            transcript: log.events.clone(),
         }
     }
 }
@@ -708,11 +750,14 @@ struct Log {
 }
 
 impl Log {
-    fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            next: 1,
-        }
+    fn from_events(events: Vec<LoggedEvent>) -> Self {
+        let next = events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .map(|seq| seq + 1)
+            .unwrap_or(1);
+        Self { events, next }
     }
 
     fn push(&mut self, event: Event) {
@@ -756,6 +801,7 @@ fn error_report(agent: &str, task: &str, reason: String) -> RunReport {
         redactions: 0,
         verifications: Vec::new(),
         trace_id: None,
+        transcript: Vec::new(),
     }
 }
 

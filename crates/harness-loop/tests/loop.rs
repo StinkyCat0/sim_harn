@@ -426,3 +426,63 @@ fn traces_capture_prompts_diffs_and_outcomes() {
     assert!(step.detail.contains("--- diff ---"), "{}", step.detail);
     assert!(step.detail.contains("+x"));
 }
+
+#[test]
+fn cancellation_stops_between_turns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Cancel(Arc<AtomicBool>);
+    impl Policy for Cancel {
+        fn name(&self) -> &str {
+            "lead"
+        }
+        fn next(&mut self, _ctx: &PolicyContext) -> Step {
+            self.0.store(true, Ordering::Relaxed);
+            Step::Say("thinking".into())
+        }
+    }
+
+    let temp = Temp::new();
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut runner = Runner::new(temp.router())
+        .cancel(flag.clone())
+        .agent(Box::new(Cancel(flag)));
+    let report = runner.run("lead", "work");
+    assert_eq!(report.status, Status::Cancelled);
+    assert_eq!(report.turns, 1);
+    assert!(report.reason.contains("cancelled"));
+}
+
+#[test]
+fn history_seeds_follow_up_prompts() {
+    let temp = Temp::new();
+    let router = temp.router();
+    let mut first = Runner::new(router.clone()).agent(Box::new(ScriptedPolicy::new(
+        "lead",
+        vec![Step::Say("remembered fact".into())],
+    )));
+    let first_report = first.run("lead", "first task");
+    let transcript = first_report.transcript.clone();
+    assert!(transcript.len() >= 2, "{}", transcript.len());
+
+    struct Capture(Arc<Mutex<String>>);
+    impl Policy for Capture {
+        fn name(&self) -> &str {
+            "lead"
+        }
+        fn next(&mut self, ctx: &PolicyContext) -> Step {
+            *self.0.lock().unwrap() = ctx.prompt.to_string();
+            Step::Finish("ok".into())
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(String::new()));
+    let mut second = Runner::new(router)
+        .history(transcript)
+        .agent(Box::new(Capture(seen.clone())));
+    let report = second.run("lead", "second task");
+    assert_eq!(report.status, Status::Completed);
+    let prompt = seen.lock().unwrap().clone();
+    assert!(prompt.contains("remembered fact"), "{prompt}");
+    assert!(prompt.contains("second task"));
+    assert!(report.transcript.len() > 2);
+}
