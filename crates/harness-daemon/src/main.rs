@@ -2,7 +2,10 @@
 //! serves the inspector. The plan is the API — anything the model would see is
 //! available to the UI before the call happens.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +19,7 @@ use harness_core::{Config, Event, LoggedEvent};
 use harness_sandbox::{Capabilities, CleanupReport, Exec, RestoreReport, SandboxError, SnapshotMeta};
 use harness_eval::{run_suite, Report as EvalReport};
 use harness_guard::Guardrails;
-use harness_provider::{load as load_provider, save as save_provider, test as test_provider, Kind as ProviderKind, ProviderConfig, ProviderPolicy, ProviderView};
+use harness_provider::{load as load_provider, presets as provider_presets, save as save_provider, test as test_provider, Kind as ProviderKind, Preset, ProviderConfig, ProviderPolicy, ProviderView};
 use harness_loop::{Limits, Policy, RunReport, Runner, ScriptedPolicy, Step};
 use harness_tools::{catalog, RouteReport, Router as ToolRouter, ToolSpec};
 use serde_json::json;
@@ -33,6 +36,7 @@ struct Inner {
     plan: Plan,
     previous: Option<Plan>,
     router: Arc<ToolRouter>,
+    cancels: BTreeMap<String, Arc<AtomicBool>>,
 }
 
 #[derive(Serialize)]
@@ -56,6 +60,7 @@ impl Inner {
             plan,
             previous: None,
             router: Arc::new(workspace_router()),
+            cancels: BTreeMap::new(),
         };
         inner.settle();
         inner
@@ -281,17 +286,83 @@ struct Ack {
     ok: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    id: String,
+    updated_at: i64,
+    events: Vec<LoggedEvent>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageView {
+    role: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionView {
+    id: String,
+    updated_at: i64,
+    messages: Vec<MessageView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunResponse {
+    #[serde(flatten)]
+    report: RunReport,
+    session: String,
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sessions_dir(root: &FsPath) -> PathBuf {
+    root.join(".sim_harn").join("sessions")
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn load_session(root: &FsPath, id: &str) -> Option<Session> {
+    if !valid_id(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(sessions_dir(root).join(format!("{id}.json"))).ok()?;
+    let mut session: Session = serde_json::from_str(&text).ok()?;
+    session.id = id.to_string();
+    Some(session)
+}
+
+fn save_session(root: &FsPath, session: &Session) -> std::io::Result<()> {
+    let dir = sessions_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let data = serde_json::to_vec_pretty(session)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(dir.join(format!("{}.json", session.id)), data)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderState {
     configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<ProviderView>,
+    presets: Vec<Preset>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderInput {
+    preset: Option<String>,
     kind: Option<ProviderKind>,
     base_url: Option<String>,
     model: Option<String>,
@@ -315,10 +386,12 @@ fn provider_state() -> ProviderState {
         Some(config) => ProviderState {
             configured: true,
             provider: Some(config.view()),
+            presets: provider_presets(),
         },
         None => ProviderState {
             configured: false,
             provider: None,
+            presets: provider_presets(),
         },
     }
 }
@@ -331,10 +404,27 @@ async fn provider_set(
     Json(input): Json<ProviderInput>,
 ) -> Result<Json<ProviderState>, (StatusCode, String)> {
     let kind = input.kind.unwrap_or(ProviderKind::OpenAi);
-    let mut config = load_provider()
-        .filter(|config| config.kind == kind)
+    let existing = load_provider();
+    let requested_preset = input.preset.clone().unwrap_or_default();
+    let same_preset = existing
+        .as_ref()
+        .map(|config| config.preset == requested_preset)
+        .unwrap_or(false);
+    let mut config = input
+        .preset
+        .as_deref()
+        .and_then(ProviderConfig::from_preset)
+        .or_else(|| existing.clone())
         .unwrap_or_else(|| ProviderConfig::defaults(kind));
+    if same_preset {
+        if let Some(previous) = &existing {
+            if input.api_key.is_none() {
+                config.api_key = previous.api_key.clone();
+            }
+        }
+    }
     config.kind = kind;
+    config.preset = requested_preset;
     if let Some(base) = input.base_url.filter(|value| !value.trim().is_empty()) {
         config.base_url = base.trim().to_string();
     }
@@ -748,14 +838,32 @@ struct RunRequest {
     verify: Option<bool>,
     approved: Option<Vec<String>>,
     policy: Option<String>,
+    session: Option<String>,
+    run_id: Option<String>,
 }
 
 async fn run_loop(
     State(app): Shared,
     Json(request): Json<RunRequest>,
-) -> Result<Json<RunReport>, (StatusCode, String)> {
-    let router = app.lock().await.router.clone();
-    let report = tokio::task::spawn_blocking(move || {
+) -> Result<Json<RunResponse>, (StatusCode, String)> {
+    let (router, cancel) = {
+        let mut inner = app.lock().await;
+        let router = inner.router.clone();
+        let cancel = request.run_id.as_ref().map(|id| {
+            let flag = Arc::new(AtomicBool::new(false));
+            inner.cancels.insert(id.clone(), flag.clone());
+            flag
+        });
+        (router, cancel)
+    };
+    let root = router.root().to_path_buf();
+    let session_id = request
+        .session
+        .clone()
+        .unwrap_or_else(|| format!("{}-{}", now_millis(), std::process::id()));
+    let run_id = request.run_id.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || -> Result<(RunReport, String), String> {
         let mut limits = Limits::default();
         if let Some(v) = request.max_turns {
             limits.max_turns = v.clamp(1, 50);
@@ -772,39 +880,108 @@ async fn run_loop(
         if let Some(v) = request.max_depth {
             limits.max_depth = v.clamp(0, 4);
         }
+
         let verifiers = if request.verify.unwrap_or(true) {
             vec!["cargo check --offline --quiet".to_string()]
         } else {
             Vec::new()
         };
+        let history = if request.session.is_some() {
+            load_session(&root, &session_id)
+                .map(|session| session.events)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let mut runner = Runner::new(router)
             .limits(limits)
             .guards(Guardrails {
                 approved: request.approved.unwrap_or_default(),
                 allow_destructive: false,
             })
-            .verifiers(verifiers);
+            .verifiers(verifiers)
+            .history(history);
+        if let Some(flag) = cancel {
+            runner = runner.cancel(flag);
+        }
+
         let task = request.task.unwrap_or_else(|| {
             "Survey the workspace and report what the tool layer does.".into()
         });
-
-        if request.policy.as_deref() == Some("model") {
+        let report = if request.policy.as_deref() == Some("model") {
             let config = load_provider().ok_or_else(|| {
                 "no model configured: save a provider in the model panel first".to_string()
             })?;
-            runner = runner.agent(Box::new(ProviderPolicy::new(config)));
-            Ok(runner.run("agent", &task))
+            runner
+                .agent(Box::new(ProviderPolicy::new(config)))
+                .run("agent", &task)
         } else {
             for agent in demo_agents() {
                 runner = runner.agent(agent);
             }
-            Ok(runner.run("lead", &task))
-        }
+            runner.run("lead", &task)
+        };
+
+        let session = Session {
+            id: session_id.clone(),
+            updated_at: now_millis(),
+            events: report.transcript.clone(),
+        };
+        save_session(&root, &session).map_err(|error| format!("session: {error}"))?;
+        Ok((report, session.id))
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    Ok(Json(report))
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(id) = &run_id {
+        app.lock().await.cancels.remove(id);
+    }
+    let (report, session) =
+        outcome.map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(RunResponse { report, session }))
+}
+
+async fn session_get(
+    State(app): Shared,
+    Path(id): Path<String>,
+) -> Result<Json<SessionView>, (StatusCode, String)> {
+    let root = app.lock().await.router.root().to_path_buf();
+    let session = load_session(&root, &id)
+        .ok_or((StatusCode::NOT_FOUND, format!("session {id}")))?;
+    let messages = session
+        .events
+        .iter()
+        .filter_map(|logged| match &logged.event {
+            Event::User { text } => Some(MessageView {
+                role: "user".into(),
+                text: text.clone(),
+            }),
+            Event::Assistant { text } => Some(MessageView {
+                role: "assistant".into(),
+                text: text.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    Ok(Json(SessionView {
+        id: session.id,
+        updated_at: session.updated_at,
+        messages,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CancelRequest {
+    id: String,
+}
+
+async fn run_cancel(State(app): Shared, Json(request): Json<CancelRequest>) -> Json<Ack> {
+    let inner = app.lock().await;
+    if let Some(flag) = inner.cancels.get(&request.id) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Json(Ack { ok: true })
 }
 
 async fn reset(State(app): Shared) -> Json<Snapshot> {
@@ -847,6 +1024,8 @@ fn app() -> Router {
         .route("/api/sandbox/drop", post(sandbox_drop))
         .route("/api/sandbox/cleanup", post(sandbox_cleanup))
         .route("/api/run", post(run_loop))
+        .route("/api/run/cancel", post(run_cancel))
+        .route("/api/session/{id}", get(session_get))
         .with_state(app_state)
 }
 
