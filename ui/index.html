@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>harness · context</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="mark">◆</span> harness <span class="sep">/</span> <span class="dim">context</span></div>
+  <div class="model" id="model">—</div>
+  <div class="meter-wrap">
+    <div class="meter-top">
+      <span id="budget-label" class="num">—</span>
+      <span id="meter-pct" class="dim num"></span>
+    </div>
+    <div class="meter"><div class="fill" id="fill"></div><div class="reserve" id="reserve"></div></div>
+  </div>
+  <div class="fp" id="fp" title="content fingerprint of the assembled prompt">—</div>
+  <div class="actions">
+    <button id="add-tool" class="btn" title="append a tool call with an oversize result">+ tool burst</button>
+    <button id="add-turn" class="btn" title="append a user turn and a reply">+ turn</button>
+    <button id="reset" class="btn ghost">reset</button>
+  </div>
+</header>
+
+<section class="composition">
+  <div class="comp-bar" id="comp-bar"></div>
+  <div class="comp-legend" id="comp-legend"></div>
+</section>
+
+<main>
+  <section class="pane log">
+    <div class="pane-head">
+      <h2>Event log</h2>
+      <span class="dim num" id="ev-meta"></span>
+    </div>
+    <ol class="events" id="events"></ol>
+  </section>
+
+  <section class="pane plan">
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-tab="plan">Plan</button>
+      <button class="tab" data-tab="prompt">Prompt</button>
+      <button class="tab" data-tab="diff">Δ previous</button>
+      <div class="grow"></div>
+      <button class="btn ghost small" id="copy">copy prompt</button>
+    </div>
+    <div class="controls">
+      <label class="ctl">budget
+        <input id="budget" type="range" min="1024" max="32768" step="256">
+        <output id="budget-out" class="num"></output>
+      </label>
+      <label class="ctl">tool cap
+        <input id="toolcap" type="range" min="200" max="6000" step="100">
+        <output id="toolcap-out" class="num"></output>
+      </label>
+    </div>
+    <div id="notice" class="notice hidden"></div>
+
+    <div class="tabpane" id="pane-plan">
+      <div class="plan-meta" id="plan-meta"></div>
+      <ol class="segments" id="segments"></ol>
+    </div>
+    <div class="tabpane hidden" id="pane-prompt"><pre id="prompt"></pre></div>
+    <div class="tabpane hidden" id="pane-diff"><ul class="diff" id="diff"></ul></div>
+  </section>
+</main>
+
+<footer>
+  <span class="hint">○ pin keeps a step verbatim · compaction is recorded, not rewritten</span>
+  <span class="grow"></span>
+  <span id="foot-stats" class="num"></span>
+  <span class="num dim">127.0.0.1:7411</span>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>

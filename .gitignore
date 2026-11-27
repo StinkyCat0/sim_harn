@@ -1,0 +1,8 @@
+/target
+*.swp
+.DS_Store
+node_modules/
+.env
+
+# unrelated local demo, not part of the harness
+/index.html

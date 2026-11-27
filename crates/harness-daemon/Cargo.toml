@@ -1,0 +1,15 @@
+[package]
+name = "harness-daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "harnessd"
+path = "src/main.rs"
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-context = { path = "../harness-context" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+serde.workspace = true

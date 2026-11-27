@@ -1,0 +1,328 @@
+const $ = (id) => document.getElementById(id);
+
+const RAIL = {
+  system: "#8b93ff",
+  rules: "#f4b942",
+  task: "#56d4c6",
+  memo: "#c39cf5",
+  scratchpad: "#6fdba0",
+  user: "#6cb2f8",
+  assistant: "#b9c6d4",
+  tool_call: "#93a1b2",
+  tool_result: "#f0a06a",
+  summary: "#56d4c6",
+};
+const ROLE = {
+  user: "#6cb2f8",
+  assistant: "#b9c6d4",
+  tool_call: "#93a1b2",
+  tool_result: "#f0a06a",
+  scratchpad: "#6fdba0",
+  memo: "#c39cf5",
+  compact: "#56d4c6",
+};
+
+const S = { data: null, tab: "plan", open: new Set(), sliderInit: false, hideExcluded: false };
+let patchTimer = null;
+let reqSeq = 0;
+
+const esc = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+const clamp = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+const firstLine = (s) => clamp(String(s).split("\n")[0].replace(/\s+/g, " ").trim(), 96);
+const live = (s) => s.fate.status === "included" || s.fate.status === "truncated";
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+/// Only the newest request may paint. A slow earlier response would otherwise
+/// overwrite a fresher plan (slider drags, fast clicks).
+async function applyFrom(pending) {
+  const id = ++reqSeq;
+  const data = await pending;
+  if (id !== reqSeq) return;
+  S.data = data;
+  render();
+}
+
+async function mutate(path, body) {
+  try {
+    await applyFrom(api(path, { method: "POST", body: JSON.stringify(body ?? {}) }));
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+/* ---------- render ---------- */
+
+function render() {
+  const d = S.data;
+  if (!d) return;
+  const { config, plan, events } = d;
+
+  $("model").textContent = config.model;
+  const ratio = plan.budget ? plan.used / plan.budget : 0;
+  $("fill").style.width = Math.min(100, ratio * 100) + "%";
+  $("fill").className = "fill" + (plan.overBudget ? " bad" : ratio > 0.9 ? " warn" : "");
+  $("reserve").style.width = plan.budget ? (plan.reserve / plan.budget) * 100 + "%" : "0";
+  $("budget-label").innerHTML = `<b>${fmt(plan.used)}</b><span class="dim"> / ${fmt(plan.effective)}</span>`;
+  $("meter-pct").textContent = pct(plan.used, plan.effective) + "%" + (plan.overBudget ? " over" : "");
+  $("fp").textContent = plan.fingerprint.slice(0, 8);
+  $("fp").title = "prompt fingerprint " + plan.fingerprint;
+
+  renderComposition(plan);
+  $("ev-meta").textContent = `${events.length} logged`;
+  $("events").innerHTML = renderEvents(events, plan, config);
+  $("notice").classList.toggle("hidden", !plan.overBudget);
+  if (plan.overBudget) {
+    $("notice").textContent = `over budget by ${fmt(plan.used - plan.effective)} tokens — pinned and recent content alone exceeds the window`;
+  }
+
+  $("plan-meta").innerHTML = renderPlanMeta(plan);
+  $("segments").innerHTML = renderSegments(plan);
+  $("prompt").textContent = plan.prompt;
+  $("diff").innerHTML = renderDiff(plan, d.previous || null);
+
+  for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.dataset.tab === S.tab);
+  $("pane-plan").classList.toggle("hidden", S.tab !== "plan");
+  $("pane-prompt").classList.toggle("hidden", S.tab !== "prompt");
+  $("pane-diff").classList.toggle("hidden", S.tab !== "diff");
+  $("copy").textContent = S.tab === "prompt" ? "copy" : "copy prompt";
+
+  const compactions = events.filter((e) => e.event.type === "compact").length;
+  $("foot-stats").textContent = `${plan.stats.events} events · ${compactions} recorded compactions · ${plan.compileUs} µs`;
+
+  if (!S.sliderInit) {
+    $("budget").value = config.budgetTokens;
+    $("toolcap").value = config.maxToolTokens;
+    S.sliderInit = true;
+  }
+  $("budget-out").textContent = fmt(config.budgetTokens);
+  $("toolcap-out").textContent = fmt(config.maxToolTokens);
+}
+
+function renderComposition(plan) {
+  const by = new Map();
+  for (const s of plan.segments) {
+    if (!live(s)) continue;
+    by.set(s.source, (by.get(s.source) || 0) + s.tokens);
+  }
+  const rows = [...by.entries()].sort((a, b) => b[1] - a[1]);
+  const total = rows.reduce((n, [, t]) => n + t, 0) || 1;
+  const color = (src) => RAIL[src] || "#6b7a8d";
+  $("comp-bar").innerHTML = rows
+    .map(
+      ([src, t]) =>
+        `<i style="width:${(t / total) * 100}%;background:${color(src)}" title="${src.replace(/_/g, " ")} · ${fmt(t)} tokens"></i>`
+    )
+    .join("");
+  $("comp-legend").innerHTML = rows
+    .map(
+      ([src, t]) =>
+        `<span style="color:${color(src)}"><i class="swatch"></i>${esc(src.replace(/_/g, " "))} <b>${fmt(t)}</b> <span class="dim">${pct(t, total)}%</span></span>`
+    )
+    .join("");
+}
+
+function renderPlanMeta(plan) {
+  const st = plan.stats;
+  const excluded = plan.segments.length - st.included;
+  return [
+    `<b>${st.included}</b> in prompt`,
+    `<span class="sep">·</span>`,
+    `<span>${st.compacted} compacted</span>`,
+    `<span class="sep">·</span>`,
+    `<span>${st.dropped} dropped</span>`,
+    `<span class="sep">·</span>`,
+    `<span>${st.truncated} cut</span>`,
+    `<span class="grow"></span>`,
+    `<button class="btn ghost small" data-toggle="excluded">${S.hideExcluded ? "show" : "hide"} ${excluded} excluded</button>`,
+  ].join("");
+}
+
+function renderEvents(events, plan, config) {
+  const bySeq = new Map(plan.segments.filter((s) => s.seq != null).map((s) => [s.seq, s]));
+  const pins = new Set(config.pins || []);
+  return events
+    .map((e) => {
+      const type = e.event.type;
+      const text = e.event.text ?? e.event.input ?? e.event.summary ?? "";
+      const seg = bySeq.get(e.seq);
+      const key = "ev" + e.seq;
+      const open = S.open.has(key);
+      const pinned = pins.has(e.seq);
+      const name = type === "compact" ? `${(e.event.covers || []).length} steps` : e.event.name || "";
+      const dot = stateDot(seg, type);
+      const tok = seg ? fmt(seg.tokens) : "";
+      return `<li class="event" style="--role:${ROLE[type] || "var(--line2)"}">
+        <div class="ev-head">
+          <span class="badge b-${type}">${esc(type.replace("_", " "))}</span>
+          <span class="ev-name">${esc(name)}</span>
+          <span class="grow"></span>
+          <span class="num dim">${tok}</span>
+          ${dot}
+          <button class="pin ${pinned ? "on" : ""}" data-pin="${e.seq}" title="${pinned ? "unpin" : "pin"} this step in context" aria-label="pin event ${e.seq}">${pinned ? "●" : "○"}</button>
+          <span class="num dim">#${e.seq}</span>
+        </div>
+        <div class="ev-body ${open ? "" : "clamp"}">${esc(text)}</div>
+        <button class="expand" data-expand="${key}">${open ? "collapse" : "expand"}</button>
+      </li>`;
+    })
+    .join("");
+}
+
+/// One glyph of state per event: where this step ended up in the plan.
+function stateDot(seg, type) {
+  if (!seg) {
+    return type === "compact"
+      ? `<span class="dotstate s-summed" title="recorded compaction"></span>`
+      : "";
+  }
+  switch (seg.fate.status) {
+    case "dropped":
+      return `<span class="dotstate s-dropped" title="dropped: ${esc(seg.fate.reason)}"></span>`;
+    case "summarized":
+      return `<span class="dotstate s-summed" title="replaced by ${esc(seg.fate.into)}"></span>`;
+    case "truncated":
+      return `<span class="dotstate s-cut" title="truncated from ${fmt(seg.originalTokens)} tokens"></span>`;
+    default:
+      return `<span class="dotstate s-in" title="in the prompt"></span>`;
+  }
+}
+
+function renderSegments(plan) {
+  const rows = S.hideExcluded ? plan.segments.filter(live) : plan.segments;
+  if (!rows.length) return `<li class="diff-empty">nothing included at this budget</li>`;
+  return rows
+    .map((s) => {
+      const on = live(s);
+      const rail = RAIL[s.source] || "#6b7a8d";
+      const width = on ? Math.min(100, Math.max(2, (s.tokens / plan.budget) * 100)) : 0;
+      const from = s.originalTokens > s.tokens ? ` <em>← ${fmt(s.originalTokens)}</em>` : "";
+      return `<li class="seg ${on ? "in" : "out"}" data-fate="${s.fate.status}" style="--rail:${rail}">
+        <span class="rail"></span>
+        <div>
+          <div class="seg-top">
+            <span class="src">${esc(s.source.replace(/_/g, " "))}</span>
+            <span class="seg-label">${esc(s.label)}</span>
+            <span class="grow"></span>
+            <span class="pri p-${s.priority}">${s.priority}</span>
+            <span class="tok" title="${pct(s.tokens, plan.used)}% of the prompt · ${fmt(s.tokens)} tokens">${fmt(s.tokens)}${from}</span>
+          </div>
+          <div class="bar" title="${fmt(s.tokens)} / ${fmt(plan.budget)} window tokens"><i style="width:${width}%"></i></div>
+          ${fateChip(s)}
+          <details><summary>${esc(firstLine(s.text))}</summary><pre>${esc(s.text)}</pre></details>
+        </div>
+      </li>`;
+    })
+    .join("");
+}
+
+function fateChip(seg) {
+  const f = seg.fate;
+  if (f.status === "truncated") return `<span class="fate truncated">truncated · −${fmt(f.dropped)} tokens</span>`;
+  if (f.status === "dropped") return `<span class="fate dropped">dropped · ${esc(f.reason)}</span>`;
+  if (f.status === "summarized") return `<span class="fate summarized">replaced by summary ${esc(f.into.replace("sum:", "").replace("-", "–"))}</span>`;
+  return "";
+}
+
+function renderDiff(cur, prev) {
+  if (!prev) return `<li class="diff-empty">no previous plan yet — mutate the session and the delta shows up here</li>`;
+  const pm = new Map(prev.segments.filter(live).map((s) => [s.id, s]));
+  const cm = new Map(cur.segments.filter(live).map((s) => [s.id, s]));
+  const rows = [];
+  for (const [id, s] of cm) {
+    if (!pm.has(id)) rows.push({ kind: "added", s });
+    else if (pm.get(id).text !== s.text) rows.push({ kind: "changed", s, before: pm.get(id) });
+  }
+  for (const [id, s] of pm) if (!cm.has(id)) rows.push({ kind: "removed", s });
+
+  const sum = `<li class="sum"><span class="sig"></span><span class="kind">total</span><span>${fmt(prev.used)} → ${fmt(cur.used)} tokens · ${rows.length} change${rows.length === 1 ? "" : "s"}</span></li>`;
+  if (!rows.length) {
+    return sum + `<li class="diff-empty">identical content and order (config change outside the plan?)</li>`;
+  }
+  const sig = { added: "+", removed: "−", changed: "~" };
+  return (
+    sum +
+    rows
+      .map(
+        (r) =>
+          `<li class="${r.kind}"><span class="sig">${sig[r.kind]}</span><span class="kind">${r.kind}</span><span>${esc(r.s.label)}</span><span class="num dim">${esc(r.s.id)}</span><span class="grow"></span><span class="num dim">${fmt(r.s.tokens)}${r.before ? ` ← ${fmt(r.before.tokens)}` : ""}</span></li>`
+      )
+      .join("")
+  );
+}
+
+/* ---------- wiring ---------- */
+
+document.addEventListener("click", (e) => {
+  const toggle = e.target.closest("[data-toggle]");
+  if (toggle) {
+    S.hideExcluded = !S.hideExcluded;
+    render();
+    return;
+  }
+  const pin = e.target.closest("[data-pin]");
+  if (pin) {
+    const seq = Number(pin.dataset.pin);
+    const on = pin.classList.contains("on");
+    mutate("/api/pin", { seq, pinned: !on });
+    return;
+  }
+  const ex = e.target.closest("[data-expand]");
+  if (ex) {
+    const k = ex.dataset.expand;
+    if (S.open.has(k)) S.open.delete(k);
+    else S.open.add(k);
+    render();
+    return;
+  }
+  const tab = e.target.closest("[data-tab]");
+  if (tab) {
+    S.tab = tab.dataset.tab;
+    render();
+  }
+});
+
+$("add-tool").onclick = () => mutate("/api/simulate/tool");
+$("add-turn").onclick = () => mutate("/api/simulate/turn");
+$("reset").onclick = () => mutate("/api/reset");
+$("copy").onclick = async () => {
+  if (!S.data) return;
+  await navigator.clipboard.writeText(S.data.plan.prompt);
+  $("copy").textContent = "copied";
+  setTimeout(() => render(), 900);
+};
+
+function pushConfig(patch) {
+  clearTimeout(patchTimer);
+  patchTimer = setTimeout(() => {
+    applyFrom(api("/api/config", { method: "PATCH", body: JSON.stringify(patch) })).catch(console.error);
+  }, 140);
+}
+
+$("budget").addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  $("budget-out").textContent = fmt(v);
+  pushConfig({ budgetTokens: v });
+});
+$("toolcap").addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  $("toolcap-out").textContent = fmt(v);
+  pushConfig({ maxToolTokens: v });
+});
+
+load();
+async function load() {
+  try {
+    await applyFrom(api("/api/state"));
+  } catch (err) {
+    $("foot-stats").textContent = "daemon unreachable";
+    console.error(err);
+  }
+}

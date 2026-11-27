@@ -1,0 +1,274 @@
+//! Local daemon: owns one session, recompiles the plan on every mutation, and
+//! serves the inspector. The plan is the API — anything the model would see is
+//! available to the UI before the call happens.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use harness_context::{compile, next_compaction, Plan};
+use harness_core::{Config, Event, LoggedEvent};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+mod demo;
+
+type Shared = State<Arc<Mutex<Inner>>>;
+
+struct Inner {
+    events: Vec<LoggedEvent>,
+    config: Config,
+    plan: Plan,
+    previous: Option<Plan>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    events: Vec<LoggedEvent>,
+    config: Config,
+    plan: Plan,
+    previous: Option<Plan>,
+}
+
+impl Inner {
+    fn seeded() -> Self {
+        let (config, events) = demo::seed();
+        let plan = compile(&events, &config);
+        let mut inner = Self {
+            events,
+            config,
+            plan,
+            previous: None,
+        };
+        inner.settle();
+        inner
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            events: self.events.clone(),
+            config: self.config.clone(),
+            plan: self.plan.clone(),
+            previous: self.previous.clone(),
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        let seq = self.events.last().map(|e| e.seq + 1).unwrap_or(1);
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.events.push(LoggedEvent { seq, at, event });
+    }
+
+    /// Append compaction records until the plan fits. Records are events, so
+    /// the effect is visible, inspectable, and stable across later turns.
+    fn settle(&mut self) {
+        for _ in 0..256 {
+            if self.plan.used <= self.plan.effective {
+                break;
+            }
+            let Some(event) = next_compaction(&self.events, &self.config) else {
+                break;
+            };
+            self.push(event);
+            self.plan = compile(&self.events, &self.config);
+        }
+    }
+
+    /// The only path to a new plan: keep the old one for the diff view.
+    fn recompile(&mut self) {
+        let next = compile(&self.events, &self.config);
+        self.previous = Some(std::mem::replace(&mut self.plan, next));
+        self.settle();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigPatch {
+    budget_tokens: Option<u32>,
+    reserve_tokens: Option<u32>,
+    max_tool_tokens: Option<u32>,
+    keep_recent: Option<usize>,
+    summarize_batch: Option<usize>,
+    summary_max_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct PinRequest {
+    seq: u64,
+    pinned: bool,
+}
+
+fn set_pin(config: &mut Config, seq: u64, pinned: bool) {
+    match config.pins.binary_search(&seq) {
+        Ok(i) if !pinned => {
+            config.pins.remove(i);
+        }
+        Err(i) if pinned => config.pins.insert(i, seq),
+        _ => {}
+    }
+}
+
+/// Debug builds serve `ui/` from disk so the inspector hot-reloads without a
+/// Rust rebuild; release builds carry the files in the binary.
+fn ui(name: &str, mime: &'static str) -> impl IntoResponse {
+    #[cfg(debug_assertions)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../ui")
+            .join(name);
+        if let Ok(body) = std::fs::read_to_string(path) {
+            return ([(header::CONTENT_TYPE, mime)], body);
+        }
+    }
+    ([(header::CONTENT_TYPE, mime)], embedded(name).to_string())
+}
+
+fn embedded(name: &str) -> &'static str {
+    match name {
+        "app.js" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/app.js")),
+        "style.css" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/style.css")),
+        _ => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/index.html")),
+    }
+}
+
+async fn index() -> impl IntoResponse {
+    ui("index.html", "text/html; charset=utf-8")
+}
+
+async fn app_js() -> impl IntoResponse {
+    ui("app.js", "text/javascript; charset=utf-8")
+}
+
+async fn style_css() -> impl IntoResponse {
+    ui("style.css", "text/css; charset=utf-8")
+}
+
+async fn state(State(app): Shared) -> Json<Snapshot> {
+    Json(app.lock().await.snapshot())
+}
+
+async fn add_event(State(app): Shared, Json(event): Json<Event>) -> Json<Snapshot> {
+    let mut inner = app.lock().await;
+    inner.push(event);
+    inner.recompile();
+    Json(inner.snapshot())
+}
+
+async fn patch_config(State(app): Shared, Json(patch): Json<ConfigPatch>) -> Json<Snapshot> {
+    let mut inner = app.lock().await;
+    let cfg = &mut inner.config;
+    if let Some(v) = patch.budget_tokens {
+        cfg.budget_tokens = v.clamp(256, 262_144);
+    }
+    if let Some(v) = patch.reserve_tokens {
+        cfg.reserve_tokens = v.min(cfg.budget_tokens);
+    }
+    if let Some(v) = patch.max_tool_tokens {
+        cfg.max_tool_tokens = v.clamp(64, 65_536);
+    }
+    if let Some(v) = patch.keep_recent {
+        cfg.keep_recent = v.min(64);
+    }
+    if let Some(v) = patch.summarize_batch {
+        cfg.summarize_batch = v.clamp(2, 64);
+    }
+    if let Some(v) = patch.summary_max_tokens {
+        cfg.summary_max_tokens = v.clamp(16, 8192);
+    }
+    inner.recompile();
+    Json(inner.snapshot())
+}
+
+async fn pin(State(app): Shared, Json(req): Json<PinRequest>) -> Json<Snapshot> {
+    let mut inner = app.lock().await;
+    set_pin(&mut inner.config, req.seq, req.pinned);
+    inner.recompile();
+    Json(inner.snapshot())
+}
+
+async fn simulate(
+    State(app): Shared,
+    Path(kind): Path<String>,
+) -> Result<Json<Snapshot>, (StatusCode, String)> {
+    let mut inner = app.lock().await;
+    match kind.as_str() {
+        "tool" => {
+            let n = inner.events.iter().filter(|e| e.event.kind() == "tool_result").count();
+            inner.push(Event::ToolCall {
+                name: "cargo test".into(),
+                input: format!("cargo test -p gateway --test stream -- --nocapture  # run {}", n + 1),
+            });
+            inner.push(Event::ToolResult {
+                name: "cargo test".into(),
+                text: demo::test_log(n + 3, 460),
+            });
+        }
+        "turn" => {
+            let n = inner.events.iter().filter(|e| e.event.kind() == "user").count();
+            inner.push(Event::User {
+                text: format!(
+                    "Iteration {n}: the failure still shows up under load. Check whether the writer drains before it signals done, and tell me what you ruled out."
+                ),
+            });
+            inner.push(Event::Assistant {
+                text: "Ruled out scheduler starvation: with 2 vCPU the timeout fires after the last poll, not before it. The drain is signalled inside the same select arm that returns, so a waiter can observe closed() while the buffered frame is still queued. I'm going to add a flush barrier before the close and re-run the 30x loop."
+                    .into(),
+            });
+        }
+        other => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("unknown simulation: {other}"),
+            ))
+        }
+    }
+    inner.recompile();
+    Ok(Json(inner.snapshot()))
+}
+
+async fn reset(State(app): Shared) -> Json<Snapshot> {
+    let mut inner = app.lock().await;
+    let previous = Some(inner.plan.clone());
+    let (config, events) = demo::seed();
+    inner.config = config;
+    inner.events = events;
+    inner.plan = compile(&inner.events, &inner.config);
+    inner.settle();
+    inner.previous = previous;
+    Json(inner.snapshot())
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Arc::new(Mutex::new(Inner::seeded()));
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/api/state", get(state))
+        .route("/api/events", post(add_event))
+        .route("/api/config", patch(patch_config))
+        .route("/api/pin", post(pin))
+        .route("/api/simulate/{kind}", post(simulate))
+        .route("/api/reset", post(reset))
+        .with_state(app);
+
+    let port: u16 = std::env::var("HARNESS_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(7411);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    println!("harnessd listening on http://{addr}");
+    axum::serve(listener, router).await.expect("serve");
+}
