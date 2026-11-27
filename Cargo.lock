@@ -194,6 +194,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-eval"
+version = "0.1.0"
+dependencies = [
+ "harness-guard",
+ "harness-loop",
+ "harness-tools",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harness-guard"
 version = "0.1.0"
 dependencies = [

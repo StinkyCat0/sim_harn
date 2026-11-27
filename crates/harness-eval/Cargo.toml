@@ -1,0 +1,11 @@
+[package]
+name = "harness-eval"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+harness-loop = { path = "../harness-loop" }
+harness-tools = { path = "../harness-tools" }
+harness-guard = { path = "../harness-guard" }
+serde.workspace = true
+serde_json.workspace = true
