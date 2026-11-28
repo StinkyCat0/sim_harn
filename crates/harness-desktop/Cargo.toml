@@ -1,0 +1,16 @@
+[package]
+name = "harness-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sim_harn-desktop"
+path = "src/main.rs"
+
+[dependencies]
+harness-daemon = { path = "../harness-daemon" }
+harness-provider = { path = "../harness-provider" }
+harness-schema = { path = "../harness-schema" }
+harness-tools = { path = "../harness-tools" }
+harness-sim = { path = "../harness-sim" }
+serde_json.workspace = true

@@ -9,6 +9,7 @@ harness-core = { path = "../harness-core" }
 harness-loop = { path = "../harness-loop" }
 harness-tools = { path = "../harness-tools" }
 harness-sandbox = { path = "../harness-sandbox" }
+harness-guard = { path = "../harness-guard" }
 harness-provider = { path = "../harness-provider" }
 harness-artifact = { path = "../harness-artifact" }
 harness-sim = { path = "../harness-sim" }

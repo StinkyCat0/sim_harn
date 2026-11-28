@@ -21,7 +21,8 @@ graph TD
   artifact[harness-artifact<br/>bundle, digest, edits]
   sim[harness-sim<br/>ledger, proposer, rounds]
   cli[harness-cli<br/>sim_harn]
-  daemon[harness-daemon<br/>API + UI]
+  daemon[harness-daemon<br/>API + web UI + chat jobs]
+  desktop[harness-desktop<br/>native GTK3 shell]
   xtask[xtask<br/>stages]
 
   schema --> protocol
@@ -43,11 +44,16 @@ graph TD
   loop --> provider
   artifact --> sim
   eval --> sim
-  protocol --> cli
-  sim --> cli
-  eval --> cli
   loop --> cli
+  schema --> daemon
+  guard --> daemon
+  tools --> daemon
+  loop --> daemon
+  sim --> daemon
+  eval --> daemon
+  protocol --> cli
   daemon --> cli
+  daemon --> desktop
 ```
 
 ## Crates
@@ -108,9 +114,15 @@ accounting, the proposer and selector seams, round ordering
 (manifest-before-eval), and cross-run continuation. It must never evaluate a
 candidate before its edit manifest exists on disk.
 
-**`harness-daemon`** owns the local HTTP API, the embedded inspector UI, and the
-desktop launcher. It must never hold harness state that cannot be reconstructed
-from `.sim_harn/`; it is a view over the files the CLI writes.
+**`harness-daemon`** owns the local HTTP API, the embedded inspector UI, chat
+jobs (start/poll/cancel), session grants and undo snapshots, and the browser
+fallback. It must never hold harness state that cannot be reconstructed from
+`.sim_harn/`; it is a view over the files the CLI writes.
+
+**`harness-desktop`** owns the native GTK3 window: four tabs over the same
+crates, worker threads for blocking turns, and cancellation through
+`ChatOptions.cancel`. It must never fork the loop or the tool layer; it is a
+second shell over the public APIs, not a second implementation.
 
 **`harness-cli`** owns argument parsing, exit codes, and the wiring of the
 layers into commands. It must never contain a second copy of a layer's logic.

@@ -3,7 +3,7 @@
 //! `spawn_blocking`; the CLI REPL calls it directly.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,9 +13,8 @@ use harness_loop::{
     run_loop, ModelPolicy, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy, StepRecord,
 };
 use harness_provider::{resolve, ProviderKind};
-use harness_schema::{
-    schema_document, validate, Budget, PolicyRef, Provenance, RunId, RunManifest, Split,
-};
+use harness_sandbox::{Config as SandboxConfig, Sandbox};
+use harness_schema::{schema_document, validate, PolicyRef, Provenance, RunId, RunManifest, Split};
 use harness_sim::{append_attempt, load_record, save_record, AttemptProposal};
 use harness_tools::BuiltinProvider;
 use serde::{Deserialize, Serialize};
@@ -67,6 +66,42 @@ pub struct ChatOutcome {
     pub approvals_required: u32,
     pub trace_path: String,
     pub sim_path: String,
+    /// Snapshot taken before the run, the baseline `undo` restores.
+    pub snapshot: Option<String>,
+    /// Files whose content the run changed relative to that baseline.
+    pub files_changed: Vec<String>,
+}
+
+/// Per-turn knobs the HTTP layer and CLI pass through. `model=false` is for
+/// tests and demos; the CLI chat and UI always request a model turn.
+pub struct ChatOptions {
+    pub model: bool,
+    /// Extra grants for this turn only, merged with the session's grants.
+    pub approved: Vec<String>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub on_step: Option<Arc<dyn Fn(&StepRecord) + Send + Sync>>,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            model: false,
+            approved: Vec::new(),
+            cancel: None,
+            on_step: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ChatOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatOptions")
+            .field("model", &self.model)
+            .field("approved", &self.approved)
+            .field("cancel", &self.cancel)
+            .field("on_step", &self.on_step.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,6 +110,34 @@ struct ChatSession {
     id: String,
     updated_at: i64,
     events: Vec<LoggedEvent>,
+    /// Operator grants (tool names or command prefixes) for this session.
+    #[serde(default)]
+    grants: Vec<String>,
+    /// Snapshot taken before the most recent turn; `undo` restores it.
+    #[serde(default)]
+    snapshot: Option<String>,
+}
+
+impl ChatSession {
+    fn empty(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            updated_at: now_ms(),
+            events: Vec::new(),
+            grants: Vec::new(),
+            snapshot: None,
+        }
+    }
+}
+
+/// `GET /api/sessions` row.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub updated_at: i64,
+    pub grants: Vec<String>,
+    pub has_snapshot: bool,
 }
 
 pub fn list_harnesses(root: &Path) -> Vec<String> {
@@ -91,14 +154,35 @@ pub fn list_harnesses(root: &Path) -> Vec<String> {
     out
 }
 
-/// `model=false` is for tests and demos; the CLI chat and UI always request a
-/// model turn.
+/// Compatibility wrapper for the native desktop app and the CLI.
 pub fn chat_once(
     root: &Path,
     prompt: &str,
     session: Option<&str>,
     harness: Option<&str>,
     model: bool,
+) -> Result<ChatOutcome, ChatError> {
+    chat_once_with(
+        root,
+        prompt,
+        session,
+        harness,
+        ChatOptions {
+            model,
+            ..ChatOptions::default()
+        },
+    )
+}
+
+/// One chat turn under explicit options: cancellation, step streaming, and
+/// extra grants. The bundle's execution profile decides the prompts, the tool
+/// set, the budget, and the redaction patterns.
+pub fn chat_once_with(
+    root: &Path,
+    prompt: &str,
+    session: Option<&str>,
+    harness: Option<&str>,
+    options: ChatOptions,
 ) -> Result<ChatOutcome, ChatError> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
@@ -108,16 +192,16 @@ pub fn chat_once(
         return Err(ChatError::BadRequest("prompt is too long".into()));
     }
 
-    let (session_id, history) = load_session(root, session)?;
+    let (session_id, chat_session) = load_session(root, session)?;
     let harness_dir = resolve_harness(root, harness)?;
     let bundle =
         load_bundle(&harness_dir).map_err(|error| ChatError::BadRequest(error.to_string()))?;
-    let system_prompt = read_prompt(&harness_dir, &bundle.prompt_policy.system_file)
-        .map_err(|error| ChatError::BadRequest(error.to_string()))?;
+    let profile =
+        load_profile(&harness_dir).map_err(|error| ChatError::BadRequest(error.to_string()))?;
     let digest =
         digest_bundle(&harness_dir).map_err(|error| ChatError::Internal(error.to_string()))?;
 
-    let provider = if model {
+    let provider = if options.model {
         Some(resolve().ok_or(ChatError::NoProvider)?.config)
     } else {
         None
@@ -134,42 +218,39 @@ pub fn chat_once(
     let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
     std::fs::create_dir_all(&run_dir)?;
 
-    let dispatcher =
-        BuiltinProvider::new(root).map_err(|error| ChatError::Io(error.to_string()))?;
+    let dispatcher = BuiltinProvider::with_descriptors_at(root, profile.tools.clone())
+        .map_err(|error| ChatError::Io(error.to_string()))?;
     let sandbox = dispatcher.sandbox_arc();
+    let snapshot_before = sandbox
+        .snapshot(&format!("chat-{session_id}"))
+        .ok()
+        .map(|meta| meta.id);
     let mut ctx = RunContext::new(
         run_id.clone(),
         root.to_path_buf(),
         Box::new(dispatcher),
-        sandbox,
+        sandbox.clone(),
         Arc::new(SystemClock) as Arc<dyn harness_core::Clock>,
         &run_dir,
         label.clone(),
     )
     .map_err(|error| ChatError::Io(error.to_string()))?;
-    ctx.history = history;
+    ctx.history = chat_session.events.clone();
     ctx.config = Config {
-        system_prompt,
-        budget_tokens: 4096,
-        reserve_tokens: 256,
-        max_tool_tokens: 2000,
-        summarize_batch: 6,
-        summary_max_tokens: 300,
-        keep_recent: 6,
+        system_prompt: profile.system_prompt.clone(),
+        budget_tokens: profile.context_budget_tokens,
+        reserve_tokens: profile.reserve_tokens,
         ..Config::default()
     };
-    ctx.budget = Budget {
-        max_turns: 8,
-        max_tool_calls: 24,
-        max_context_tokens: 8192,
-        max_total_tokens: 200_000,
-        max_seconds: 300,
-        max_depth: 2,
-        stall_after: 3,
-    };
+    ctx.budget = profile.budget.clone();
     ctx.domain = bundle.domain.clone();
     ctx.benchmark = "local_coding_v1".into();
     ctx.verifiers = Vec::new();
+    ctx.redact_patterns = profile.redaction_patterns.clone();
+    ctx.guard.approved = merged_grants(&chat_session.grants, &options.approved);
+    ctx.guard.soft_guard = profile.soft_guard;
+    ctx.cancel = options.cancel;
+    ctx.on_step = options.on_step;
 
     let manifest = RunManifest {
         v: 1,
@@ -203,8 +284,28 @@ pub fn chat_once(
             .closing("scripted chat turn complete"),
         ),
     };
-    let report = run_loop(prompt, &mut ctx, policy.as_mut());
-    save_session(root, &session_id, &report)?;
+    let task_prompt = profile.task_prompt(prompt);
+    let report = run_loop(&task_prompt, &mut ctx, policy.as_mut());
+
+    let snapshot_after = sandbox
+        .snapshot(&format!("chat-{session_id}-after"))
+        .ok()
+        .map(|meta| meta.id);
+    let files_changed = match (&snapshot_before, &snapshot_after) {
+        (Some(from), Some(to)) => sandbox.changed_files(from, to).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let stored_snapshot = snapshot_before
+        .clone()
+        .or_else(|| chat_session.snapshot.clone());
+    save_session(
+        root,
+        &session_id,
+        &report,
+        &chat_session.grants,
+        stored_snapshot.as_deref(),
+        &profile.redaction_patterns,
+    )?;
     let sim_path = record_session_turn(
         root,
         &session_id,
@@ -213,6 +314,7 @@ pub fn chat_once(
         &bundle.domain,
         &digest,
         &label,
+        &files_changed,
     )?;
 
     Ok(ChatOutcome {
@@ -229,7 +331,24 @@ pub fn chat_once(
         approvals_required: report.approvals_required,
         trace_path: report.trace_path.display().to_string(),
         sim_path: sim_path.display().to_string(),
+        snapshot: stored_snapshot,
+        files_changed,
     })
+}
+
+/// Session grants first, then one-shot grants, trimmed and deduplicated.
+fn merged_grants(session_grants: &[String], extra: &[String]) -> Vec<String> {
+    let mut grants: Vec<String> = Vec::new();
+    for grant in session_grants.iter().chain(extra.iter()) {
+        let grant = grant.trim();
+        if grant.is_empty() {
+            continue;
+        }
+        if !grants.iter().any(|existing| existing == grant) {
+            grants.push(grant.to_string());
+        }
+    }
+    grants
 }
 
 /// The session ledger uses the SIM record shape for work history: one problem
@@ -243,6 +362,7 @@ fn record_session_turn(
     bundle_domain: &str,
     digest: &harness_schema::HarnessDigest,
     label: &PolicyRef,
+    files_changed: &[String],
 ) -> Result<PathBuf, ChatError> {
     let path = root
         .join(".sim_harn")
@@ -289,7 +409,7 @@ fn record_session_turn(
             prompt.trim().chars().take(160).collect::<String>(),
             report.reason
         ),
-        files: Vec::new(),
+        files: files_changed.to_vec(),
         predicted: Vec::new(),
         fixed: Vec::new(),
         missed: Vec::new(),
@@ -350,41 +470,96 @@ fn resolve_harness(root: &Path, requested: Option<&str>) -> Result<PathBuf, Chat
         .map_err(|error| ChatError::BadRequest(format!("{}: {error}", candidate.display())))
 }
 
-fn load_session(
-    root: &Path,
-    requested: Option<&str>,
-) -> Result<(String, Vec<LoggedEvent>), ChatError> {
-    let Some(id) = requested.filter(|id| !id.trim().is_empty()) else {
-        return Ok((new_session_id(), Vec::new()));
-    };
-    if id.len() > 64
+fn validate_session_id(id: &str) -> Result<String, ChatError> {
+    let id = id.trim();
+    if id.is_empty()
+        || id.len() > 64
         || !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(ChatError::BadRequest("invalid session id".into()));
     }
-    let path = session_path(root, id);
-    if !path.exists() {
-        return Ok((id.to_string(), Vec::new()));
-    }
-    let text = std::fs::read_to_string(&path)?;
-    let session: ChatSession = serde_json::from_str(&text)
-        .map_err(|error| ChatError::Internal(format!("{}: {error}", path.display())))?;
-    Ok((session.id, session.events))
+    Ok(id.to_string())
 }
 
-fn save_session(root: &Path, id: &str, report: &RunReport) -> Result<(), ChatError> {
-    let dir = root.join(".sim_harn").join("sessions");
-    std::fs::create_dir_all(&dir)?;
+fn read_session(root: &Path, id: &str) -> Result<ChatSession, ChatError> {
+    let path = session_path(root, id);
+    if !path.exists() {
+        return Ok(ChatSession::empty(id));
+    }
+    let text = std::fs::read_to_string(&path)?;
+    serde_json::from_str(&text)
+        .map_err(|error| ChatError::Internal(format!("{}: {error}", path.display())))
+}
+
+fn load_session(root: &Path, requested: Option<&str>) -> Result<(String, ChatSession), ChatError> {
+    match requested.filter(|id| !id.trim().is_empty()) {
+        None => {
+            let id = new_session_id();
+            let session = ChatSession::empty(&id);
+            Ok((id, session))
+        }
+        Some(id) => {
+            let id = validate_session_id(id)?;
+            let session = read_session(root, &id)?;
+            Ok((id, session))
+        }
+    }
+}
+
+fn save_session(
+    root: &Path,
+    id: &str,
+    report: &RunReport,
+    grants: &[String],
+    snapshot: Option<&str>,
+    patterns: &[String],
+) -> Result<(), ChatError> {
+    let events = report
+        .transcript
+        .iter()
+        .cloned()
+        .map(|mut logged| {
+            scrub_event(&mut logged.event, patterns);
+            logged
+        })
+        .collect();
     let session = ChatSession {
         id: id.to_string(),
         updated_at: now_ms(),
-        events: report.transcript.clone(),
+        events,
+        grants: grants.to_vec(),
+        snapshot: snapshot.map(str::to_string),
     };
-    let bytes = serde_json::to_vec_pretty(&session)
+    write_session(root, &session)
+}
+
+fn scrub(text: &mut String, patterns: &[String]) {
+    let (clean, _) = redact(text);
+    let (clean, _) = redact_patterns(&clean, patterns);
+    *text = clean;
+}
+
+fn scrub_event(event: &mut Event, patterns: &[String]) {
+    match event {
+        Event::User { text }
+        | Event::Assistant { text }
+        | Event::ToolResult { text, .. }
+        | Event::Scratchpad { text }
+        | Event::Memo { text, .. } => scrub(text, patterns),
+        Event::ToolCall { input, .. } => scrub(input, patterns),
+        Event::Compact { summary, .. } => scrub(summary, patterns),
+    }
+}
+
+/// Atomic session write: temp file in the same directory, then rename.
+fn write_session(root: &Path, session: &ChatSession) -> Result<(), ChatError> {
+    let dir = root.join(".sim_harn").join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec_pretty(session)
         .map_err(|error| ChatError::Internal(error.to_string()))?;
-    let path = session_path(root, id);
+    let path = session_path(root, &session.id);
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, &path)?;
@@ -395,6 +570,83 @@ fn session_path(root: &Path, id: &str) -> PathBuf {
     root.join(".sim_harn")
         .join("sessions")
         .join(format!("{id}.json"))
+}
+
+/// `GET /api/sessions`: every parseable session, newest first.
+pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
+    let dir = root.join(".sim_harn").join("sessions");
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(session) = serde_json::from_str::<ChatSession>(&text) else {
+            continue;
+        };
+        out.push(SessionSummary {
+            id: session.id,
+            updated_at: session.updated_at,
+            grants: session.grants,
+            has_snapshot: session.snapshot.is_some(),
+        });
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+/// Grant a tool name or command prefix for the rest of the session. The grant
+/// is stored on the session and appended to `.sim_harn/approvals.jsonl`.
+pub fn approve_session(root: &Path, session: &str, prefix: &str) -> Result<Vec<String>, ChatError> {
+    let id = validate_session_id(session)?;
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Err(ChatError::BadRequest(
+            "approval prefix must not be empty".into(),
+        ));
+    }
+    if prefix.chars().count() > 200 || prefix.contains(['\n', '\r']) {
+        return Err(ChatError::BadRequest(
+            "approval prefix is too long or contains a newline".into(),
+        ));
+    }
+
+    let mut state = read_session(root, &id)?;
+    if !state.grants.iter().any(|grant| grant == prefix) {
+        state.grants.push(prefix.to_string());
+    }
+    state.updated_at = now_ms();
+    write_session(root, &state)?;
+
+    ApprovalLedger::open(root)
+        .map_err(|error| ChatError::Io(error.to_string()))?
+        .grant(prefix)
+        .map_err(|error| ChatError::Io(error.to_string()))?;
+    Ok(state.grants)
+}
+
+/// Restore the snapshot taken before the session's latest turn and return its
+/// id.
+pub fn undo_session(root: &Path, session: &str) -> Result<String, ChatError> {
+    let id = validate_session_id(session)?;
+    let mut state = read_session(root, &id)?;
+    let snapshot = state
+        .snapshot
+        .clone()
+        .ok_or_else(|| ChatError::BadRequest(format!("session `{id}` has no snapshot to undo")))?;
+    let sandbox =
+        Sandbox::new(SandboxConfig::new(root)).map_err(|error| ChatError::Io(error.to_string()))?;
+    sandbox
+        .restore(&snapshot)
+        .map_err(|error| ChatError::Internal(error.to_string()))?;
+    state.updated_at = now_ms();
+    write_session(root, &state)?;
+    Ok(snapshot)
 }
 
 fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), ChatError> {
@@ -472,4 +724,165 @@ pub fn chat_scripted(
     session: Option<&str>,
 ) -> Result<ChatOutcome, ChatError> {
     chat_once(root, prompt, session, None, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("daemon-chat-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn approve_session_persists_grants_and_writes_ledger_scope() {
+        let root = temp_root("grants");
+        seed_harness(&root).unwrap();
+
+        assert_eq!(
+            approve_session(&root, "s-grants", "git push").unwrap(),
+            vec!["git push".to_string()]
+        );
+        // Whitespace is trimmed and duplicates are not added twice.
+        assert_eq!(
+            approve_session(&root, "s-grants", "  git push  ").unwrap(),
+            vec!["git push".to_string()]
+        );
+        assert!(approve_session(&root, "s-grants", "   ").is_err());
+        assert!(approve_session(&root, "../escape", "git push").is_err());
+
+        let session: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(session_path(&root, "s-grants")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(session["grants"], serde_json::json!(["git push"]));
+
+        let ledger = std::fs::read_to_string(root.join(".sim_harn/approvals.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert_eq!(line["decision"], "granted");
+            assert_eq!(line["scope"], "git push");
+            assert!(
+                line.get("stepId").is_none(),
+                "grants are not step scoped: {line}"
+            );
+        }
+
+        let sessions = list_sessions(&root);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s-grants");
+        assert_eq!(sessions[0].grants, vec!["git push".to_string()]);
+        assert!(!sessions[0].has_snapshot);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_after_run_reports_writes_and_undo_restores_content() {
+        let root = temp_root("snapshot");
+        seed_harness(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), b"original").unwrap();
+
+        let wrote = Arc::new(AtomicBool::new(false));
+        let wrote_step = Arc::clone(&wrote);
+        let write_root = root.clone();
+        let options = ChatOptions {
+            model: false,
+            approved: Vec::new(),
+            cancel: None,
+            on_step: Some(Arc::new(move |_step: &StepRecord| {
+                if !wrote_step.swap(true, Ordering::SeqCst) {
+                    std::fs::write(write_root.join("made-during-run.txt"), b"written").unwrap();
+                }
+            })),
+        };
+        let outcome = chat_once_with(&root, "write something", None, None, options).unwrap();
+        assert_eq!(outcome.status, "completed", "{}", outcome.reason);
+        assert!(outcome.snapshot.is_some());
+        assert!(
+            outcome
+                .files_changed
+                .contains(&"made-during-run.txt".to_string()),
+            "{:?}",
+            outcome.files_changed
+        );
+
+        // The snapshot is stored on the session and undo restores it.
+        assert_eq!(
+            read_session(&root, &outcome.session_id).unwrap().snapshot,
+            outcome.snapshot
+        );
+        std::fs::write(root.join("notes.txt"), b"tampered").unwrap();
+        let restored = undo_session(&root, &outcome.session_id).unwrap();
+        assert_eq!(restored, outcome.snapshot.clone().unwrap());
+        assert_eq!(std::fs::read(root.join("notes.txt")).unwrap(), b"original");
+        assert!(!root.join("made-during-run.txt").exists());
+
+        assert!(undo_session(&root, "s-no-snapshot").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_turn_returns_cancelled() {
+        let root = temp_root("cancel");
+        seed_harness(&root).unwrap();
+        let options = ChatOptions {
+            model: false,
+            approved: Vec::new(),
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            on_step: None,
+        };
+        let outcome = chat_once_with(&root, "stop now", None, None, options).unwrap();
+        assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.reason, "cancelled by the caller");
+        assert_eq!(outcome.turns, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merged_grants_are_trimmed_and_deduplicated() {
+        assert_eq!(
+            merged_grants(
+                &["git push".to_string(), " rm".to_string()],
+                &[
+                    "git push".to_string(),
+                    "  ".to_string(),
+                    "shell".to_string()
+                ]
+            ),
+            vec![
+                "git push".to_string(),
+                "rm".to_string(),
+                "shell".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn persisted_events_are_scrubbed() {
+        let mut event = Event::ToolResult {
+            name: "shell".into(),
+            text: "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH custom-secret"
+                .into(),
+        };
+        scrub_event(&mut event, &["custom-[a-z]+".into()]);
+        let text = event.text();
+        assert!(
+            !text.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"),
+            "{text}"
+        );
+        assert!(!text.contains("custom-secret"), "{text}");
+    }
 }

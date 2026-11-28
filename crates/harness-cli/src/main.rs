@@ -13,9 +13,10 @@ use harness_loop::RunContext;
 use harness_provider::subscription_login::{ChatGptBrowserLogin, ChatGptDeviceLogin, ClaudeLogin};
 use harness_provider::{ProviderConfig, Subscription};
 use harness_schema::{
-    schema_document, validate, Budget, BundleId, PolicyRef, RunId, RunManifest, RunStatus,
-    SimRecord, Split,
+    schema_document, validate, Budget, BundleId, EvalCase, EvalReport, PolicyRef, ProblemId, RunId,
+    RunManifest, RunStatus, SimRecord, Split,
 };
+use harness_sim::{Evaluator, RoundConfig, RoundError, RoundEval, RoundSummary};
 
 // A closed pipe (`sim_harn inspect <run> | head`) is not a harness failure.
 macro_rules! println {
@@ -40,6 +41,9 @@ USAGE
   sim_harn run --task <text> --harness <path> [--policy scripted|model]
                [--split none|evolve|heldOut] [--workspace <dir>]
   sim_harn eval --split evolve|heldOut
+  sim_harn improve --harness <path> [--rounds <n>] [--k <n>]
+                   [--split evolve|heldOut] [--selector model|rule]
+                   [--run <runId>] [--sim <path>]
   sim_harn inspect <runId>
   sim_harn sim show <runId>
   sim_harn sim continue --from <runId> --harness <path> --domain <domain>
@@ -74,6 +78,7 @@ fn main() -> ExitCode {
         Some("chat") => chat(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("eval") => eval(&args[1..]),
+        Some("improve") => improve(&args[1..]),
         Some("inspect") => inspect(&args[1..]),
         Some("sim") => sim(&args[1..]),
         Some("provider") => provider(&args[1..]),
@@ -81,7 +86,7 @@ fn main() -> ExitCode {
         Some("logout") => logout(&args[1..]),
         Some("tool-serve") => tool_serve(&args[1..]),
         Some("serve") => daemon_serve(),
-        Some("desktop") => daemon_desktop(),
+        Some("desktop") => daemon_desktop(&args[1..]),
         Some(other) => {
             eprintln!("sim_harn: unknown argument `{other}`\n");
             print!("{HELP}");
@@ -190,9 +195,8 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(USING_USAGE);
         }
     };
-    let system_prompt = match harness_artifact::prompt(&harness, &bundle.prompt_policy.system_file)
-    {
-        Ok(text) => text,
+    let profile = match harness_artifact::load_profile(&harness) {
+        Ok(profile) => profile,
         Err(error) => {
             eprintln!("sim_harn run: {error}");
             return ExitCode::from(USING_USAGE);
@@ -213,7 +217,10 @@ fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(RUN_FAILED);
     }
     let run_dir = paths.run_dir(run_id.as_str());
-    let dispatcher = match harness_tools::BuiltinProvider::new(&workspace) {
+    let dispatcher = match harness_tools::BuiltinProvider::with_descriptors_at(
+        &workspace,
+        profile.tools.clone(),
+    ) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("sim_harn run: {error}");
@@ -259,21 +266,21 @@ fn run(args: &[String]) -> ExitCode {
         }
     };
     ctx.config = Config {
-        system_prompt,
-        budget_tokens: 4096,
-        reserve_tokens: 256,
-        max_tool_tokens: 1200,
+        system_prompt: profile.system_prompt.clone(),
+        budget_tokens: profile.context_budget_tokens,
+        reserve_tokens: profile.reserve_tokens,
+        max_tool_tokens: 2000,
         summarize_batch: 6,
-        summary_max_tokens: 220,
-        keep_recent: 4,
+        summary_max_tokens: 300,
+        keep_recent: 6,
         ..Config::default()
     };
-    ctx.budget = Budget {
-        max_turns: flag(args, "--max-turns")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(12),
-        ..Budget::default()
-    };
+    ctx.budget = profile.budget.clone();
+    if let Some(max_turns) = flag(args, "--max-turns").and_then(|value| value.parse().ok()) {
+        ctx.budget.max_turns = max_turns;
+    }
+    ctx.guard.soft_guard = profile.soft_guard;
+    ctx.redact_patterns = profile.redaction_patterns.clone();
     ctx.domain = bundle.domain.clone();
     ctx.benchmark = "local_coding_v1".into();
 
@@ -323,7 +330,8 @@ fn run(args: &[String]) -> ExitCode {
             .closing("scripted run complete"),
         ),
     };
-    let report = harness_loop::run_loop(task, &mut ctx, policy.as_mut());
+    let task_prompt = profile.task_prompt(task);
+    let report = harness_loop::run_loop(&task_prompt, &mut ctx, policy.as_mut());
 
     let report_path = run_dir.join("report.json");
     if let Ok(encoded) = serde_json::to_vec_pretty(&report) {
@@ -370,6 +378,7 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), String> 
 fn chat(args: &[String]) -> ExitCode {
     let harness = flag(args, "--harness");
     let mut session = flag(args, "--session").map(str::to_string);
+    let mut last_files: Vec<String> = Vec::new();
     let root = match cwd() {
         Ok(root) => root,
         Err(code) => return code,
@@ -408,7 +417,7 @@ fn chat(args: &[String]) -> ExitCode {
             "/exit" | "/quit" => break,
             "/help" => {
                 println!(
-                    "commands: /help, /new, /session, /model, /sim, /exit\n\
+                    "commands: /help, /new, /session, /model, /sim, /approve <prefix>, /undo, /files, /exit\n\
                      anything else is sent to the agent with tools enabled."
                 );
                 continue;
@@ -434,6 +443,49 @@ fn chat(args: &[String]) -> ExitCode {
                 match harness_sim::load_record(&path) {
                     Ok(record) => print_sim(&record),
                     Err(error) => println!("no session SIM yet: {error}"),
+                }
+                continue;
+            }
+            p if p.starts_with("/approve ") => {
+                let Some(id) = session.as_deref() else {
+                    println!("no session yet");
+                    continue;
+                };
+                let prefix = p.trim_start_matches("/approve ").trim();
+                if prefix.is_empty() {
+                    println!("usage: /approve <tool name or command prefix>");
+                    continue;
+                }
+                match harness_daemon::chat::approve_session(&root, id, prefix) {
+                    Ok(grants) => {
+                        println!("approved {:?}; grants: {:?}", prefix, grants);
+                        println!("resend the request to use the grant");
+                    }
+                    Err(error) => println!("approve failed: {error}"),
+                }
+                continue;
+            }
+            "/undo" => {
+                let Some(id) = session.as_deref() else {
+                    println!("no session yet");
+                    continue;
+                };
+                match harness_daemon::chat::undo_session(&root, id) {
+                    Ok(snapshot) => {
+                        println!("restored snapshot {snapshot}");
+                        last_files.clear();
+                    }
+                    Err(error) => println!("undo failed: {error}"),
+                }
+                continue;
+            }
+            "/files" => {
+                if last_files.is_empty() {
+                    println!("no file changes recorded in the last turn");
+                } else {
+                    for path in &last_files {
+                        println!("{path}");
+                    }
                 }
                 continue;
             }
@@ -482,6 +534,13 @@ fn chat(args: &[String]) -> ExitCode {
                 }
                 println!("  trace: {}\n", outcome.trace_path);
                 println!("  sim:   {}\n", outcome.sim_path);
+                last_files = outcome.files_changed.clone();
+                if !last_files.is_empty() {
+                    println!("  changed: {}", last_files.join(", "));
+                }
+                if let Some(snapshot) = &outcome.snapshot {
+                    println!("  undo: /undo (snapshot {snapshot})");
+                }
             }
             Err(harness_daemon::ChatError::NoProvider) => {
                 eprintln!("sim_harn chat: no provider configured");
@@ -526,6 +585,352 @@ fn eval(args: &[String]) -> ExitCode {
             ExitCode::from(RUN_FAILED)
         }
     }
+}
+
+/// The real model case policy: every eval case runs through the provider with
+/// the same harness bundle, rather than a scripted transcript.
+struct ModelCases {
+    config: ProviderConfig,
+}
+
+impl harness_eval::CasePolicy for ModelCases {
+    fn for_case(&self, _case: &EvalCase) -> Box<dyn harness_loop::Policy> {
+        Box::new(harness_loop::ModelPolicy::new(self.config.clone()))
+    }
+}
+
+/// Evaluate a candidate harness with model-driven cases and report it in the
+/// shape the SIM round machinery expects.
+struct HarnessEvaluator {
+    config: ProviderConfig,
+    split: SplitName,
+}
+
+impl Evaluator for HarnessEvaluator {
+    fn evaluate(&self, harness: &Path, config: &RoundConfig) -> Result<RoundEval, RoundError> {
+        let report = harness_eval::run_split_with_harness(
+            &config.project_root,
+            self.split,
+            Some(harness),
+            &ModelCases {
+                config: self.config.clone(),
+            },
+        )
+        .map_err(|error| RoundError::Io(error.to_string()))?;
+        let mut passed_cases = Vec::new();
+        let mut failed_cases = Vec::new();
+        for case in &report.cases {
+            if case.passed {
+                passed_cases.push(case.id.clone());
+            } else {
+                failed_cases.push(case.id.clone());
+            }
+        }
+        let report_path = config
+            .project_root
+            .join(".sim_harn")
+            .join("evals")
+            .join("reports")
+            .join(format!("{}.json", report.run_id));
+        Ok(RoundEval {
+            score: report.score,
+            passed: report.passed,
+            total: report.total,
+            report_path,
+            created_at: report.created_at,
+            passed_cases,
+            failed_cases,
+        })
+    }
+}
+
+fn feedback_from_report(report: &EvalReport, notes: String) -> harness_sim::Feedback {
+    let mut failing = Vec::new();
+    let mut passed = Vec::new();
+    for case in &report.cases {
+        if case.passed {
+            passed.push(case.id.clone());
+        } else {
+            failing.push(case.id.clone());
+        }
+    }
+    harness_sim::Feedback {
+        failing,
+        passed,
+        score: report.score,
+        notes,
+    }
+}
+
+fn problem_prefix(attempt: &harness_schema::AttemptId) -> Option<ProblemId> {
+    attempt
+        .as_str()
+        .split_once(':')
+        .and_then(|(problem, _)| ProblemId::parse(problem).ok())
+}
+
+fn improve(args: &[String]) -> ExitCode {
+    let Some(harness_raw) = flag(args, "--harness") else {
+        eprintln!("sim_harn improve: --harness is required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let rounds: u32 = match flag(args, "--rounds").unwrap_or("1").parse() {
+        Ok(rounds) if rounds >= 1 => rounds,
+        _ => {
+            eprintln!("sim_harn improve: --rounds must be a positive integer");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    let k: usize = match flag(args, "--k").unwrap_or("2").parse() {
+        Ok(k) if k >= 1 => k,
+        _ => {
+            eprintln!("sim_harn improve: --k must be a positive integer");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    let split = match flag(args, "--split").unwrap_or("evolve") {
+        "evolve" => SplitName::Evolve,
+        "heldOut" | "heldout" => SplitName::HeldOut,
+        other => {
+            eprintln!("sim_harn improve: unknown split `{other}` (evolve, heldOut)");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    let selector_kind = flag(args, "--selector").unwrap_or("model");
+    if !matches!(selector_kind, "model" | "rule") {
+        eprintln!("sim_harn improve: --selector must be model or rule");
+        return ExitCode::from(USING_USAGE);
+    }
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let harness = PathBuf::from(harness_raw);
+
+    // Fail early when the chosen harness cannot be executed. `load_profile`
+    // proves the prompts and tool catalog resolve; `load` carries the domain
+    // and `digest_bundle` the identity used by runs and continuation.
+    let profile = match harness_artifact::load_profile(&harness) {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("sim_harn improve: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let bundle = match harness_artifact::load(&harness) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("sim_harn improve: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let digest = match harness_artifact::digest_bundle(&harness) {
+        Ok(digest) => digest,
+        Err(error) => {
+            eprintln!("sim_harn improve: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let Some(resolved) = harness_provider::resolve() else {
+        eprintln!(
+            "sim_harn improve: no model configured (provider.json or OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY)"
+        );
+        return ExitCode::from(RUN_FAILED);
+    };
+    let provider_config = resolved.config;
+    let label = policy_label(provider_config.kind, &provider_config.model);
+
+    let case_count = match harness_eval::split::load(&root, split) {
+        Ok(cases) => cases.len(),
+        Err(error) => {
+            eprintln!("sim_harn improve: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    println!("model eval: {case_count} cases per candidate; this uses the provider");
+
+    let cases = ModelCases {
+        config: provider_config.clone(),
+    };
+    let baseline = match harness_eval::run_split_with_harness(&root, split, Some(&harness), &cases)
+    {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("sim_harn improve: baseline eval: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let baseline_score = baseline.score;
+    println!(
+        "baseline {}/{}  score {:.2}",
+        baseline.passed, baseline.total, baseline.score
+    );
+    let mut feedback =
+        feedback_from_report(&baseline, format!("baseline score {:.2}", baseline.score));
+    let mut current_score = baseline_score;
+
+    let run_id = match flag(args, "--run") {
+        Some(raw) => match RunId::parse(raw) {
+            Ok(run_id) => run_id,
+            Err(error) => {
+                eprintln!("sim_harn improve: {error}");
+                return ExitCode::from(USING_USAGE);
+            }
+        },
+        None => harness_eval::suite::new_run_id(),
+    };
+    let sim_path = flag(args, "--sim")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| harness_sim::sim_path_for(&root, &run_id));
+    if !sim_path.exists() {
+        if let Err(error) = harness_sim::save_record(&sim_path, &SimRecord::empty()) {
+            eprintln!("sim_harn improve: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    }
+
+    let manifest = RunManifest {
+        v: 1,
+        run_id: run_id.clone(),
+        created_at: now_ms(),
+        task: format!("improve harness {}", profile.bundle_id),
+        domain: bundle.domain.clone(),
+        benchmark: "local_coding_v1".into(),
+        split: split.as_schema(),
+        policy: label.clone(),
+        harness_digest: digest,
+        budget: Budget::default(),
+        workspace_root: root.display().to_string(),
+        parent_run_id: None,
+        sim_path: Some(sim_path.display().to_string()),
+    };
+    let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
+    if let Err(error) = write_manifest(&run_dir, &manifest) {
+        eprintln!("sim_harn improve: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+
+    let selector: Box<dyn harness_sim::Selector> = match selector_kind {
+        "model" => Box::new(harness_sim::ModelSelector {
+            config: provider_config.clone(),
+        }),
+        _ => Box::new(harness_sim::RuleSelector),
+    };
+    let evaluator = HarnessEvaluator {
+        config: provider_config.clone(),
+        split,
+    };
+    let proposer = harness_sim::ModelProposer {
+        config: provider_config.clone(),
+    };
+
+    let mut base_harness = harness;
+    let mut history: Vec<RoundSummary> = Vec::new();
+    for round in 1..=rounds {
+        let round_config = RoundConfig {
+            project_root: root.clone(),
+            run_id: run_id.clone(),
+            round,
+            base_harness: base_harness.clone(),
+            sim_path: sim_path.clone(),
+            domain: bundle.domain.clone(),
+            benchmark: "local_coding_v1".into(),
+            policy: label.clone(),
+            feedback: feedback.clone(),
+            baseline_score: current_score,
+            history: history.clone(),
+            k,
+        };
+        let outcome =
+            match harness_sim::run_round(&round_config, &proposer, selector.as_ref(), &evaluator) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("sim_harn improve: round {round}: {error}");
+                    return ExitCode::from(RUN_FAILED);
+                }
+            };
+        for candidate in &outcome.candidates {
+            println!(
+                "  candidate {} {}/{}  score {:.2}  files {}",
+                candidate.index,
+                candidate.passed,
+                candidate.total,
+                candidate.score,
+                candidate.files_changed
+            );
+        }
+        match outcome.selected {
+            Some(index) => {
+                let report_path = match outcome.eval_reports.get(index as usize) {
+                    Some(path) => PathBuf::from(path),
+                    None => {
+                        eprintln!(
+                            "sim_harn improve: round {round}: selected candidate has no eval report"
+                        );
+                        return ExitCode::from(RUN_FAILED);
+                    }
+                };
+                let report_text = match std::fs::read_to_string(&report_path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!(
+                            "sim_harn improve: round {round}: {}: {error}",
+                            report_path.display()
+                        );
+                        return ExitCode::from(RUN_FAILED);
+                    }
+                };
+                let report: EvalReport = match serde_json::from_str(&report_text) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        eprintln!(
+                            "sim_harn improve: round {round}: {}: {error}",
+                            report_path.display()
+                        );
+                        return ExitCode::from(RUN_FAILED);
+                    }
+                };
+                feedback = feedback_from_report(
+                    &report,
+                    format!("round {round} selected candidate {index}"),
+                );
+                current_score = report.score;
+                if let Some(candidate) = outcome
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.index == index)
+                {
+                    base_harness = PathBuf::from(&candidate.harness_path);
+                }
+                let problem = outcome.attempt.as_ref().and_then(problem_prefix);
+                history.push(RoundSummary {
+                    round,
+                    score: current_score,
+                    accepted: true,
+                    problem,
+                });
+                println!(
+                    "round {round}: selected candidate {index} {}/{} score {:.2}",
+                    report.passed, report.total, report.score
+                );
+            }
+            None => {
+                history.push(RoundSummary {
+                    round,
+                    score: current_score,
+                    accepted: false,
+                    problem: None,
+                });
+                println!("round {round}: no candidate selected");
+            }
+        }
+    }
+
+    println!(
+        "improved {run_id}: baseline {baseline_score:.2} -> best {current_score:.2}; sim {}",
+        sim_path.display()
+    );
+    ExitCode::SUCCESS
 }
 
 fn inspect(args: &[String]) -> ExitCode {
@@ -1013,7 +1418,9 @@ fn tool_serve(args: &[String]) -> ExitCode {
                 Ok(root) => root,
                 Err(code) => return code,
             };
-            let mut provider = match harness_tools::BuiltinProvider::new(root) {
+            let mut provider = match harness_tools::BuiltinProvider::new(root)
+                .map(|provider| provider.with_guard(Default::default()))
+            {
                 Ok(provider) => provider,
                 Err(error) => {
                     eprintln!("sim_harn tool-serve: {error}");
@@ -1050,7 +1457,48 @@ fn daemon_serve() -> ExitCode {
     }
 }
 
-fn daemon_desktop() -> ExitCode {
+fn daemon_desktop(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "--browser") {
+        return desktop_browser();
+    }
+    let Some(binary) = desktop_binary() else {
+        eprintln!("sim_harn desktop: sim_harn-desktop is not installed; using the browser");
+        return desktop_browser();
+    };
+    match std::process::Command::new(&binary).status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => {
+            eprintln!(
+                "sim_harn desktop: {} exited with {status}",
+                binary.display()
+            );
+            ExitCode::from(RUN_FAILED)
+        }
+        Err(error) => {
+            eprintln!(
+                "sim_harn desktop: cannot launch {}: {error}",
+                binary.display()
+            );
+            eprintln!("sim_harn desktop: retry with `sim_harn desktop --browser`");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn desktop_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let candidate = exe.with_file_name("sim_harn-desktop");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("sim_harn-desktop"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn desktop_browser() -> ExitCode {
     match harness_daemon::desktop_blocking() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

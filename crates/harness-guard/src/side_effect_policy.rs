@@ -15,13 +15,30 @@ use serde_json::Value;
 
 use crate::verdict::Verdict;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardRules {
     /// Exact tool names or command prefixes granted for this run.
     pub approved: Vec<String>,
     /// Escape hatch for the approval class; hard denies still apply.
     pub allow_destructive: bool,
+    /// When false, soft approvals are skipped; hard denials still apply.
+    #[serde(default = "default_true")]
+    pub soft_guard: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for GuardRules {
+    fn default() -> Self {
+        Self {
+            approved: Vec::new(),
+            allow_destructive: false,
+            soft_guard: true,
+        }
+    }
 }
 
 /// Never allowed, even with `allow_destructive`.
@@ -120,6 +137,10 @@ fn check_command(tool: &str, command: &str, rules: &GuardRules) -> Verdict {
         return Verdict::Allow;
     }
 
+    if !rules.soft_guard {
+        return Verdict::Allow;
+    }
+
     for (needle, _why) in SOFT {
         if lowered.contains(needle) {
             if rules.allow_destructive {
@@ -180,6 +201,7 @@ mod tests {
         let rules = GuardRules {
             approved: vec!["*".into()],
             allow_destructive: true,
+            soft_guard: true,
         };
         let shell_tool = descriptor("shell", SideEffect::Exec);
         for command in [
@@ -203,6 +225,23 @@ mod tests {
     }
 
     #[test]
+    fn disabling_soft_guard_allows_soft_commands_but_not_hard_denials() {
+        let rules = GuardRules {
+            soft_guard: false,
+            ..GuardRules::default()
+        };
+        let shell_tool = descriptor("shell", SideEffect::Exec);
+        assert_eq!(
+            check(&shell_tool, &shell("rm -rf target"), &rules),
+            Verdict::Allow
+        );
+        assert!(matches!(
+            check(&shell_tool, &shell("rm -rf /"), &rules),
+            Verdict::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn soft_commands_need_a_grant() {
         let rules = GuardRules::default();
         let shell_tool = descriptor("shell", SideEffect::Exec);
@@ -222,6 +261,7 @@ mod tests {
         let rules = GuardRules {
             approved: vec!["git push".into()],
             allow_destructive: false,
+            soft_guard: true,
         };
         let shell_tool = descriptor("shell", SideEffect::Exec);
         assert_eq!(
@@ -243,6 +283,7 @@ mod tests {
         let rules = GuardRules {
             approved: vec!["shell".into()],
             allow_destructive: false,
+            soft_guard: true,
         };
         let shell_tool = descriptor("shell", SideEffect::Exec);
         assert_eq!(

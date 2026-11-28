@@ -27,6 +27,12 @@ pub enum PolicyAction {
 
 pub trait Policy {
     fn next(&mut self, view: &PolicyView<'_>) -> PolicyAction;
+
+    /// Token usage of the most recent provider reply, when the policy has one.
+    /// The loop prefers this over its character heuristic for reply traces.
+    fn last_usage(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 pub struct ScriptedPolicy {
@@ -61,6 +67,7 @@ impl Policy for ScriptedPolicy {
 pub struct ModelPolicy {
     config: ProviderConfig,
     pending: VecDeque<PolicyAction>,
+    last_usage: Option<(u32, u32)>,
 }
 
 impl ModelPolicy {
@@ -68,17 +75,20 @@ impl ModelPolicy {
         Self {
             config,
             pending: VecDeque::new(),
+            last_usage: None,
         }
     }
 }
 
 impl Policy for ModelPolicy {
     fn next(&mut self, view: &PolicyView<'_>) -> PolicyAction {
+        self.last_usage = None;
         if let Some(action) = self.pending.pop_front() {
             return action;
         }
         match harness_provider::complete(&self.config, view.prompt, view.tools) {
             Ok(reply) => {
+                self.last_usage = Some((reply.tokens_in, reply.tokens_out));
                 let mut calls: VecDeque<PolicyAction> = reply
                     .tool_calls
                     .into_iter()
@@ -102,5 +112,9 @@ impl Policy for ModelPolicy {
                 reason: format!("provider error: {error}"),
             },
         }
+    }
+
+    fn last_usage(&self) -> Option<(u32, u32)> {
+        self.last_usage
     }
 }

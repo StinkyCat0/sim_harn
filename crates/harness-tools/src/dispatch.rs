@@ -153,6 +153,15 @@ pub struct BuiltinProvider {
     workspace: Workspace,
     sandbox: Arc<Sandbox>,
     allow_shell: bool,
+    descriptors: Vec<harness_schema::ToolDescriptor>,
+    guard: Option<harness_guard::GuardRules>,
+}
+
+fn has_handler(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search" | "shell"
+    )
 }
 
 impl BuiltinProvider {
@@ -167,11 +176,60 @@ impl BuiltinProvider {
             workspace,
             sandbox: Arc::new(sandbox),
             allow_shell: true,
+            descriptors: tool_catalog::catalog(),
+            guard: None,
         })
+    }
+
+    /// Build a provider whose visible tool set is exactly `descriptors`. Every
+    /// name must have a built-in handler; anything else is a bundle error, not
+    /// a runtime surprise. The workspace is the current directory (useful for
+    /// protocol and descriptor tests); use `new` when a run needs its own root.
+    pub fn with_descriptors(
+        descriptors: Vec<harness_schema::ToolDescriptor>,
+    ) -> std::io::Result<Self> {
+        let root = std::env::current_dir()?;
+        Self::with_descriptors_at(root, descriptors)
+    }
+
+    /// Same as `with_descriptors`, but the workspace is explicit. Runs and
+    /// eval fixtures use this so path confinement applies to their own root.
+    pub fn with_descriptors_at(
+        root: impl AsRef<Path>,
+        descriptors: Vec<harness_schema::ToolDescriptor>,
+    ) -> std::io::Result<Self> {
+        let mut provider = Self::new(root)?;
+        provider.set_descriptors(descriptors)?;
+        Ok(provider)
+    }
+
+    fn set_descriptors(
+        &mut self,
+        descriptors: Vec<harness_schema::ToolDescriptor>,
+    ) -> std::io::Result<()> {
+        if let Some(missing) = descriptors.iter().find(|tool| !has_handler(&tool.name)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("tool `{}` has no built-in handler", missing.name),
+            ));
+        }
+        self.descriptors = descriptors;
+        Ok(())
+    }
+
+    pub fn descriptors(&self) -> &[harness_schema::ToolDescriptor] {
+        &self.descriptors
     }
 
     pub fn allow_shell(mut self, allow: bool) -> Self {
         self.allow_shell = allow;
+        self
+    }
+
+    /// Enforce guard rules inside dispatch. The loop normally checks first;
+    /// this protects direct callers such as `sim_harn tool-serve`.
+    pub fn with_guard(mut self, rules: harness_guard::GuardRules) -> Self {
+        self.guard = Some(rules);
         self
     }
 
@@ -189,7 +247,7 @@ impl BuiltinProvider {
 
     pub fn dispatch(&self, name: &str, arguments: &Value) -> ToolCallOutcome {
         let started = Instant::now();
-        let Some(descriptor) = tool_catalog::find(name) else {
+        let Some(descriptor) = self.descriptors.iter().find(|tool| tool.name == name) else {
             return failure(
                 ToolFailure::UnknownTool {
                     name: name.to_string(),
@@ -210,6 +268,35 @@ impl BuiltinProvider {
                 },
                 started,
             );
+        }
+        if let Some(rules) = &self.guard {
+            match harness_guard::check(descriptor, arguments, rules) {
+                harness_guard::Verdict::Allow => {}
+                harness_guard::Verdict::Deny { rule } => {
+                    return ToolCallOutcome {
+                        content: Vec::new(),
+                        structured: None,
+                        is_error: true,
+                        exit_code: None,
+                        sandboxed: false,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        refusal: Some(Refusal::GuardDenied(rule)),
+                    };
+                }
+                harness_guard::Verdict::RequireApproval => {
+                    return ToolCallOutcome {
+                        content: Vec::new(),
+                        structured: None,
+                        is_error: true,
+                        exit_code: None,
+                        sandboxed: false,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        refusal: Some(Refusal::ApprovalRequired(format!(
+                            "`{name}` requires an explicit grant"
+                        ))),
+                    };
+                }
+            }
         }
         if descriptor.sandbox == SandboxClass::Required
             && !self.sandbox.capabilities().filesystem_isolated
@@ -275,7 +362,7 @@ impl BuiltinProvider {
 
 impl ToolProvider for BuiltinProvider {
     fn list_tools(&self) -> Vec<harness_schema::ToolDescriptor> {
-        tool_catalog::catalog()
+        self.descriptors.clone()
     }
 
     fn call(

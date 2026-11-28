@@ -33,7 +33,26 @@ impl Proposer for ModelProposer {
 
         let reply = harness_provider::complete(&self.config, &prompt, &[])
             .map_err(|error| ProposerError::new(error.to_string()))?;
-        parse_candidates(&reply.text)
+        match parse_candidates(&reply.text) {
+            Ok(candidates) => Ok(candidates),
+            Err(first) => {
+                // Models sometimes emit `null` for a required string or wrap the
+                // object in prose. One repair turn is cheaper than losing the
+                // round; the retry sees the exact contract error.
+                let repair = format!(
+                    "{PROPOSER_PROMPT}\n\n## Repair\n\nYour previous reply was invalid: {first}\n\
+                     Return only the JSON object in the output contract. Every required string \
+                     (`citedProblemId`, `newProblemName`, `rationale`, each `path` and `op`) \
+                     must be a non-null string; `newProblemId` alone may be null.\n\n\
+                     Previous reply:\n{}",
+                    reply.text
+                );
+                let repaired = harness_provider::complete(&self.config, &repair, &[])
+                    .map_err(|error| ProposerError::new(error.to_string()))?;
+                parse_candidates(&repaired.text)
+                    .map_err(|second| ProposerError::new(format!("{first}; retry: {second}")))
+            }
+        }
     }
 }
 

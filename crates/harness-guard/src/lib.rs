@@ -15,6 +15,6 @@ pub mod side_effect_policy;
 pub mod verdict;
 
 pub use approval_ledger::{ApprovalLedger, Decision};
-pub use credential_redaction::redact;
+pub use credential_redaction::{redact, redact_patterns};
 pub use side_effect_policy::{check, GuardRules};
 pub use verdict::Verdict;

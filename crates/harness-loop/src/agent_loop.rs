@@ -3,12 +3,13 @@
 //! denial is a recorded error result that the model may recover from.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use harness_context::{compile_at, next_compaction, token_estimate::count, PlanHead};
 use harness_core::{Clock, Config, Event, LoggedEvent, Seq};
-use harness_guard::{redact, ApprovalLedger, Decision, GuardRules};
+use harness_guard::{redact, redact_patterns, ApprovalLedger, Decision, GuardRules};
 use harness_protocol::{Approval, HarnessMeta, ToolProvider};
 use harness_sandbox::Sandbox;
 use harness_schema::{
@@ -45,6 +46,14 @@ pub struct RunContext {
     pub dispatcher: Box<dyn ToolProvider>,
     pub sandbox: Arc<Sandbox>,
     pub depth: u32,
+    /// Caller-supplied regexes redacted from every compiled prompt in addition
+    /// to the built-in credential shapes.
+    pub redact_patterns: Vec<String>,
+    /// Cooperative cancellation: set by the caller, observed at turn boundaries
+    /// and immediately before each tool dispatch.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Invoked with every step record as soon as it is appended.
+    pub on_step: Option<Arc<dyn Fn(&StepRecord) + Send + Sync>>,
 }
 
 impl RunContext {
@@ -78,6 +87,9 @@ impl RunContext {
             dispatcher,
             sandbox,
             depth: 0,
+            redact_patterns: Vec::new(),
+            cancel: None,
+            on_step: None,
         })
     }
 }
@@ -137,6 +149,11 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
     }
 
     loop {
+        if cancel_requested(ctx) {
+            stop = Some((RunStatus::Cancelled, "cancelled by the caller".into()));
+            break;
+        }
+
         if let Some((limit, reason)) = turn_budget::exhausted(
             &ctx.budget,
             turn,
@@ -177,6 +194,8 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
 
         let (redacted, redacted_count) = redact(&plan.prompt);
         redactions += redacted_count as u32;
+        let (redacted, custom_count) = redact_patterns(&redacted, &ctx.redact_patterns);
+        redactions += custom_count as u32;
 
         let record = TraceRecord::ContextCompiled {
             v: 1,
@@ -216,10 +235,15 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
             tools: &ctx.tools,
         };
         let action = policy.next(&view);
+        let usage = policy.last_usage();
 
         match action {
             PolicyAction::Reply { text } => {
-                let tokens = count(&text);
+                let estimated = count(&text);
+                let (tokens_in, tokens) = match usage {
+                    Some((tokens_in, tokens_out)) => (tokens_in, tokens_out),
+                    None => (plan.used_tokens, estimated),
+                };
                 total_tokens = total_tokens.saturating_add(tokens);
                 push_event(
                     &mut events,
@@ -234,7 +258,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     turn,
                     step: reply_step,
                     text: text.clone(),
-                    tokens_in: plan.used_tokens,
+                    tokens_in,
                     tokens_out: tokens,
                     tool_calls: Vec::new(),
                 };
@@ -242,16 +266,20 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     stop = Some((RunStatus::Error, format!("trace: {error}")));
                     break;
                 }
-                records.push(StepRecord {
-                    turn,
-                    step: reply_step,
-                    kind: StepKind::Assistant.as_str().into(),
-                    label: "assistant".into(),
-                    detail: cap(&text, 4000),
-                    ok: true,
-                    tokens,
-                    duration_ms: 0,
-                });
+                push_step(
+                    ctx,
+                    &mut records,
+                    StepRecord {
+                        turn,
+                        step: reply_step,
+                        kind: StepKind::Assistant.as_str().into(),
+                        label: "assistant".into(),
+                        detail: cap(&text, 4000),
+                        ok: true,
+                        tokens,
+                        duration_ms: 0,
+                    },
+                );
             }
             PolicyAction::Call { tool, arguments } => {
                 let call_step = step;
@@ -394,6 +422,13 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                                         + descriptor.timeout_ms as u64,
                                     approval,
                                 };
+                                if cancel_requested(ctx) {
+                                    stop = Some((
+                                        RunStatus::Cancelled,
+                                        "cancelled by the caller".into(),
+                                    ));
+                                    break;
+                                }
                                 let result = tool_dispatch::dispatch(
                                     ctx.dispatcher.as_mut(),
                                     &tool,
@@ -430,16 +465,20 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                 );
                 let tokens = count(&text);
                 total_tokens = total_tokens.saturating_add(tokens);
-                records.push(StepRecord {
-                    turn,
-                    step: call_step,
-                    kind: kind.as_str().into(),
-                    label: tool.clone(),
-                    detail: cap(&text, 4000),
-                    ok: !is_error,
-                    tokens,
-                    duration_ms,
-                });
+                push_step(
+                    ctx,
+                    &mut records,
+                    StepRecord {
+                        turn,
+                        step: call_step,
+                        kind: kind.as_str().into(),
+                        label: tool.clone(),
+                        detail: cap(&text, 4000),
+                        ok: !is_error,
+                        tokens,
+                        duration_ms,
+                    },
+                );
 
                 let record = TraceRecord::ToolResult {
                     v: 1,
@@ -477,16 +516,20 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                         let tokens = count(&verification.output);
                         total_tokens = total_tokens.saturating_add(tokens);
                         let verify_step = step;
-                        records.push(StepRecord {
-                            turn,
-                            step: verify_step,
-                            kind: StepKind::Verify.as_str().into(),
-                            label: command.clone(),
-                            detail: cap(&verification.output, 4000),
-                            ok: verification.ok,
-                            tokens,
-                            duration_ms: verification.duration_ms,
-                        });
+                        push_step(
+                            ctx,
+                            &mut records,
+                            StepRecord {
+                                turn,
+                                step: verify_step,
+                                kind: StepKind::Verify.as_str().into(),
+                                label: command.clone(),
+                                detail: cap(&verification.output, 4000),
+                                ok: verification.ok,
+                                tokens,
+                                duration_ms: verification.duration_ms,
+                            },
+                        );
                         let record = TraceRecord::VerifyResult {
                             v: 1,
                             ts: ctx.clock.now_ms(),
@@ -512,7 +555,11 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
             }
             PolicyAction::Stop { reason } => {
                 let failed = reason.starts_with("provider error:");
-                let tokens = count(&reason);
+                let estimated = count(&reason);
+                let (tokens_in, tokens) = match usage {
+                    Some((tokens_in, tokens_out)) => (tokens_in, tokens_out),
+                    None => (plan.used_tokens, estimated),
+                };
                 total_tokens = total_tokens.saturating_add(tokens);
                 push_event(
                     &mut events,
@@ -529,7 +576,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     turn,
                     step: finish_step,
                     text: reason.clone(),
-                    tokens_in: plan.used_tokens,
+                    tokens_in,
                     tokens_out: tokens,
                     tool_calls: Vec::new(),
                 };
@@ -537,16 +584,20 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     stop = Some((RunStatus::Error, format!("trace: {error}")));
                     break;
                 }
-                records.push(StepRecord {
-                    turn,
-                    step: finish_step,
-                    kind: StepKind::Finish.as_str().into(),
-                    label: "finish".into(),
-                    detail: cap(&reason, 4000),
-                    ok: !failed,
-                    tokens,
-                    duration_ms: 0,
-                });
+                push_step(
+                    ctx,
+                    &mut records,
+                    StepRecord {
+                        turn,
+                        step: finish_step,
+                        kind: StepKind::Finish.as_str().into(),
+                        label: "finish".into(),
+                        detail: cap(&reason, 4000),
+                        ok: !failed,
+                        tokens,
+                        duration_ms: 0,
+                    },
+                );
                 if !failed {
                     final_text = Some(reason.clone());
                 }
@@ -662,6 +713,21 @@ fn push_event(events: &mut Vec<LoggedEvent>, seq: &mut Seq, event: Event) {
         event,
     });
     *seq += 1;
+}
+
+fn cancel_requested(ctx: &RunContext) -> bool {
+    ctx.cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn push_step(ctx: &RunContext, records: &mut Vec<StepRecord>, record: StepRecord) {
+    records.push(record);
+    if let Some(callback) = ctx.on_step.clone() {
+        if let Some(record) = records.last() {
+            callback(record);
+        }
+    }
 }
 
 fn cap(text: &str, max_chars: usize) -> String {
