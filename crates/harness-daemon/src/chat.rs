@@ -26,6 +26,7 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum ChatError {
     NoProvider,
     BadRequest(String),
+    Busy(String),
     Io(String),
     Internal(String),
 }
@@ -37,6 +38,7 @@ impl std::fmt::Display for ChatError {
                 "no provider configured: save a key in the Provider tab, export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY, or run `sim_harn login anthropic|openai`",
             ),
             ChatError::BadRequest(message) => f.write_str(message),
+            ChatError::Busy(message) => write!(f, "busy: {message}"),
             ChatError::Io(message) => write!(f, "io: {message}"),
             ChatError::Internal(message) => write!(f, "internal: {message}"),
         }
@@ -51,7 +53,7 @@ impl From<std::io::Error> for ChatError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatOutcome {
     pub session_id: String,
@@ -193,7 +195,20 @@ pub fn chat_once_with(
         return Err(ChatError::BadRequest("prompt is too long".into()));
     }
 
-    let (session_id, chat_session) = load_session(root, session)?;
+    let requested = match session {
+        Some(id) => validate_session_id(id)?,
+        None => new_session_id(),
+    };
+    let _session_lock = crate::lock::session_lock(root, &requested).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            ChatError::Busy(format!(
+                "session `{requested}` is running in another client"
+            ))
+        } else {
+            ChatError::Io(error.to_string())
+        }
+    })?;
+    let (session_id, chat_session) = load_session(root, Some(&requested))?;
     let harness_dir = resolve_harness(root, harness)?;
     let bundle =
         load_bundle(&harness_dir).map_err(|error| ChatError::BadRequest(error.to_string()))?;
@@ -953,6 +968,23 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("custom-secret"), "{text}");
+    }
+
+    #[test]
+    fn a_second_client_gets_busy_for_the_same_session() {
+        let root = temp_root("lock");
+        seed_harness(&root).unwrap();
+        let _held = crate::lock::session_lock(&root, "s-locked").unwrap();
+        let error = chat_once_with(
+            &root,
+            "hello",
+            Some("s-locked"),
+            None,
+            ChatOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ChatError::Busy(_)), "{error:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
