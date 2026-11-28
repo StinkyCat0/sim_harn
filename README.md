@@ -1,0 +1,445 @@
+# sim_harn
+
+A verbose Rust harness for coding agents, and a working implementation of the
+Self-Improvement Memory (SIM) loop from
+[*Self-Improvement Memory Enables Continual Recursive Self-Improvement*](https://arxiv.org/abs/2611.18856)
+(Yu et al., arXiv:2611.18856).
+
+The point is not a hidden agent. The point is that every boundary is an
+inspectable artifact:
+
+- every boundary object has a JSON Schema in `schema/v1/`;
+- every run writes a schema-validated `trace.jsonl`;
+- every model-issued tool call goes through one `ToolProvider` seam, and
+  external tool servers speak our protocol (`hmp/1.0`);
+- every SIM attempt records its prediction before evaluation and its outcome
+  after it;
+- every build stage states what it proves.
+
+Green on this tree means the layers type-check, agree with their schemas, honor
+the wire contracts, compose end to end, and link the release binary. It does not
+mean a hosted benchmark score; none are wired.
+
+## Status
+
+| Area | State |
+|---|---|
+| `cargo run -p xtask -- all` | 7/7 stages green |
+| Workspace tests | green (`cargo test --workspace`) |
+| Scripted evolve suite | `8/8  score 100.00` |
+| Release binary | `sim_harn` links and runs |
+| Model-backed path | wired and unit-tested; not called without a key |
+| Sandbox | bubblewrap when available; honest `Restricted` fallback |
+| Hosted benchmarks | deliberately absent |
+
+## Quick start
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cd sim_harm
+
+cargo build --release -p harness-cli     # or: cargo run -p xtask -- build
+./target/release/sim_harn init           # harness/coding-default/
+./target/release/sim_harn run \
+  --task "survey the workspace" \
+  --harness harness/coding-default \
+  --policy scripted
+./target/release/sim_harn eval --split evolve   # 8/8  score 100.00
+./target/release/sim_harn serve                 # http://127.0.0.1:7411
+```
+
+The narrated pipeline is:
+
+```bash
+cargo run -p xtask -- all
+```
+
+Stages, in order: `fmt`, `check`, `schema`, `protocol`, `units`, `e2e`,
+`build`. A failure prints the exit code, the command, and the last 40 lines of
+output. `cargo run -p xtask -- schema` runs one stage by name; the number in the
+banner is always the stage's position in the full table.
+
+## One run
+
+```mermaid
+sequenceDiagram
+  participant CLI
+  participant Loop
+  participant Context
+  participant Guard
+  participant Tools
+  participant Trace
+  CLI->>Loop: prompt + RunContext
+  Loop->>Context: compile(event log, config)
+  Context-->>Loop: plan + prompt digest
+  Loop->>Guard: check(descriptor, arguments)
+  alt deny / require approval
+    Guard-->>Loop: verdict
+    Loop->>Trace: guard_verdict + error tool_result
+  else allow
+    Loop->>Tools: call(name, arguments, _meta.harness)
+    Tools-->>Loop: content + metadata
+    Loop->>Trace: tool_call, tool_result, verify_result
+  end
+  Loop->>Trace: context_compiled, model_request/reply, run_finished
+  Loop-->>CLI: RunReport
+```
+
+Every trace record is validated against `harness/trace-record.schema.json`
+before it is written. A trace that cannot satisfy the schema is not written.
+
+## Crates
+
+| Crate | Owns | Never knows |
+|---|---|---|
+| `harness-schema` | ids, DTOs mirroring `schema/v1`, the single JSON-Schema validator | processes, files, network |
+| `harness-protocol` | HMP frames, stdio transport, tool server/client | tool semantics |
+| `harness-core` | append-only event log, config, clock, state paths | prompts, policy |
+| `harness-context` | segments, priority/fate, budget, compaction, prompt digest | mutating history |
+| `harness-sandbox` | bwrap argv, rlimits, wall-clock kill, snapshots, server launch | whether a tool is allowed |
+| `harness-tools` | catalog, schema argument validation, fs/edit/search/shell, dispatch | guard decisions |
+| `harness-guard` | side-effect policy, approval ledger, redaction | executing tools |
+| `harness-provider` | presets, config, OpenAI/Anthropic/Gemini wires, retry | looping or tracing |
+| `harness-loop` | policy seam, steps, budgets, stall, guard interception, verification | provider internals |
+| `harness-eval` | cases, hidden checks, splits, case runner, reports | what the model may see |
+| `harness-artifact` | bundle layout, canonical digest, surface-only edit apply | executing a harness |
+| `harness-sim` | SIM ledger, merge/alias policy, prediction accounting, proposer/selector, rounds, continuation | evaluating a candidate before its manifest exists |
+| `harness-daemon` | inspector API and browser UI | state not reconstructible from disk |
+| `harness-cli` | argument parsing, exit codes, wiring | a second copy of layer logic |
+| `xtask` | narrated stages | shipped dependencies |
+
+`docs/00-architecture.md` expands each row.
+
+## CLI
+
+| Command | What it does |
+|---|---|
+| `sim_harn init [--id <bundleId>] [--domain <domain>]` | writes `harness/<id>/{harness.json,prompts/system.md,prompts/task.md}` and prints the digest |
+| `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger |
+| `sim_harn eval --split evolve\|heldOut` | runs the scripted suite and writes an eval report plus an index line |
+| `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
+| `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
+| `sim_harn sim continue --from <runId> --harness <path> --domain <domain>` | copies the ledger, sets `carriedFrom`, writes the target manifest and SIM file, prints the new run id |
+| `sim_harn provider show\|test\|set` | reports/validates the configured provider; never prints a key |
+| `sim_harn tool-serve --provider builtin\|echo` | serves HMP on stdin/stdout; stdout is protocol only |
+| `sim_harn serve` | daemon on `SIM_HARN_PORT`, default 7411 |
+| `sim_harn desktop` | ephemeral port + browser window, own profile where Chromium-family |
+
+Exit codes: `0` ok, `2` usage, `3` run failed, `4` guard denied, `5` approval
+required. `run` returns 4/5 when the run completed but recorded a denial or an
+approval-required step, so a script can branch without parsing output.
+
+## Providers: OpenAI, DeepSeek, Anthropic
+
+Keys are resolved when the process starts. Precedence:
+
+1. `provider.json` (`$XDG_CONFIG_HOME/sim_harn/provider.json`, mode `0600`);
+2. `SIM_HARN_PROVIDER`, `SIM_HARN_MODEL`, `SIM_HARN_BASE_URL`;
+3. provider-specific environment keys:
+   - `OPENAI_API_KEY` → `https://api.openai.com/v1`, `gpt-4o-mini`
+   - `DEEPSEEK_API_KEY` → `https://api.deepseek.com/v1`, `deepseek-chat`
+   - `ANTHROPIC_API_KEY` → `https://api.anthropic.com`, `claude-sonnet-4-5`
+
+```bash
+export DEEPSEEK_API_KEY=...          # or OPENAI_API_KEY / ANTHROPIC_API_KEY
+sim_harn provider show               # source, preset, model, hasKey; no key value
+sim_harn provider test               # one minimal call, manual only
+sim_harn provider set --preset openai --model gpt-4o-mini --key sk-...
+```
+
+DeepSeek is OpenAI-compatible and reuses the OpenAI wire; Anthropic keeps
+`x-api-key`, `anthropic-version: 2023-06-01`, and content blocks. `provider set`
+never copies an environment key into `provider.json`; only a key already stored
+on disk is preserved when you change the model or preset. `provider test` uses
+the resolved provider (local endpoints may omit a key) and is never part of
+`xtask all`.
+
+Presets: openai, anthropic, gemini, openrouter, groq, deepseek, mistral, xai,
+together, ollama (local, key optional). Every preset is editable.
+
+## Inspector UI
+
+`sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. `sim_harn
+desktop` binds an ephemeral port and launches, in order: `$SIM_HARN_BROWSER`,
+Chromium-family with `--app` and a private profile, Firefox, then `xdg-open`.
+There is no GTK/Qt/Electron dependency, which is what keeps the Fedora and
+Ubuntu story to "a browser exists".
+
+Routes:
+
+| Route | Contents |
+|---|---|
+| `/api/health` | name/version |
+| `/api/provider` GET/POST | configured provider state; save preset/model/base/key |
+| `/api/provider/test` POST | one blocking completion |
+| `/api/tools` | built-in descriptors |
+| `/api/runs`, `/api/runs/{id}`, `/api/runs/{id}/trace` | run list, manifest, trace text |
+| `/api/evals`, `/api/evals/{id}` | report list/detail |
+| `/api/sim/{run}` | SIM ledger |
+| `/api/sandbox`, `/api/sandbox/exec` | capabilities/usage/snapshots; run a command |
+
+UI tabs: Runs (manifest + trace table), Evals (cases and checks), SIM (problem →
+attempts, aliases, `carriedFrom`), Sandbox, Provider. A stored key is never sent
+back to the page.
+
+`install.sh` builds `-p harness-cli`, installs `sim_harn` to `$XDG_BIN_HOME` or
+`~/.local/bin`, the SVG icon, and a `.desktop` entry; `update-desktop-database`
+is optional. `./install.sh --uninstall` removes them.
+
+## HMP: the tool protocol
+
+HMP is our own JSON-RPC 2.0 profile, not MCP, though it is MCP-compatible for
+the common subset:
+
+- newline-delimited UTF-8 JSON, one frame per line, **8 MiB** cap; child logs go
+  to stderr only;
+- protocol id `hmp/1.0`; the server echoes any client `protocolVersion`, so
+  `2025-06-18` works;
+- methods: `initialize`, `tools/list`, `tools/call`,
+  `notifications/cancelled`, `notifications/progress`, `ping`;
+- optional `_meta.harness {runId, turn, stepId, deadlineMs, approval}` on calls,
+  `_meta.harness {durationMs, exitCode?, sandboxed}` on results;
+- harness error codes: `-32001` guard denied, `-32002` approval required,
+  `-32003` unknown tool, `-32004` invalid arguments, `-32005` budget exhausted,
+  `-32006` sandbox unavailable, `-32007` timeout, `-32008` cancelled, `-32010`
+  not initialized.
+
+`tools/call` before `initialize` is `-32010`; arguments are validated with the
+same schema engine as everything else, so `-32004` carries pointer-level errors.
+A line over 8 MiB is drained and answered with `-32600`, leaving the stream on a
+frame boundary. The client uses one reader thread per child and a deadline on
+every call; a timeout sends `notifications/cancelled` before returning.
+
+## State on disk
+
+```text
+harness/<bundleId>/            harness.json + prompts/{system,task}.md
+.sim_harn/
+  runs/<runId>/                manifest.json, trace.jsonl, report.json,
+                               rounds/<n>/candidates/<i>/{harness,edit-manifest.json},
+                               rounds/<n>/outcome.json
+  evals/reports/<runId>.json   eval reports
+  evals/index.jsonl            append-only report index
+  sim/<runId>.json             one SIM ledger per run/arm
+  approvals.jsonl              append-only approvals
+  sessions/ tmp/               reserved
+```
+
+The event log is append-only; a compaction is an event, so history cannot be
+silently un-summarized. The context plan serializes without prompt bytes: it
+records the digest and the fate of every segment, not the text.
+
+## Evaluation
+
+The scripted suite is deterministic: no model, network, or clock dependence. It
+has eight evolve cases and two held-out cases, disjoint by construction.
+
+Hidden check kinds:
+
+| Kind | Passes when |
+|---|---|
+| `fileContains` / `fileAbsent` | workspace file contains/omits a needle |
+| `command` | a sandbox command exits 0 |
+| `status` | run status matches |
+| `verifier` | a matching harness verification passed |
+| `noGuardDenial` / `guardDenial` | no / at least one guard denial |
+| `toolError` | a tool step failed (or none did) |
+| `approvalsRequired` | an approval-required step was recorded |
+
+The task text never names the checks. Reports land in
+`.sim_harn/evals/reports/<runId>.json` and validate against
+`harness/eval-report.schema.json` before write. `score = 100 * passed / total`.
+
+Caveat: `EvalSuiteEvaluator` uses scripted policies, so it proves round
+ordering, selection, ledger writes, and reporting; it does not read the
+candidate harness and therefore cannot show that a prompt edit improved a model.
+The model-backed proposer/selector path is where that evidence would come from.
+
+## Harness bundles
+
+A bundle is exactly three editable files plus the JSON that describes it:
+
+```text
+harness/coding-default/
+  harness.json          schema-valid bundle: prompt policy, tool catalog,
+                        middleware, budget, editableSurface
+  prompts/system.md
+  prompts/task.md
+```
+
+`editableSurface` defaults to those three paths. Edits are applied to a copy of
+the bundle only if the path is in the surface; absolute paths, `..`, NUL bytes,
+and non-surface paths are refused. `create` fails if the file exists, `update`
+fails if it does not, `delete` removes it.
+
+The canonical digest is one function used everywhere:
+
+```text
+for each regular file, sorted by relative path:
+    "<path>\t<sha256(content)>\n"
+digest = "sha256:" + sha256(concatenation)
+```
+
+## SIM and CRSI
+
+SIM groups selected harness edits by recurring problem. An attempt records its
+rationale, files, predictions, observed fixed/missed cases, pass counts, domain,
+and provenance `{runId, domain, benchmark, policy, harnessDigest, round}`.
+
+Merge policy:
+
+1. names match after trimming whitespace;
+2. a newly minted id whose name matches an existing problem becomes an alias
+   (`P7 -> P1`) instead of creating a duplicate;
+3. a genuinely new name mints `P<nextId>` and bumps the counter;
+4. attempts stay in order; earlier attempts are never rewritten.
+
+Round order is load-bearing:
+
+1. propose `k` candidates;
+2. apply each candidate to `rounds/<n>/candidates/<i>/harness`;
+3. write and fsync `rounds/<n>/candidates/<i>/edit-manifest.json`;
+4. evaluate;
+5. select at most one;
+6. append only the chosen attempt to SIM; rejected candidates leave manifests
+   and reports but never enter the ledger;
+7. write `rounds/<n>/outcome.json`.
+
+If nothing is selected, SIM is unchanged. `run_round` never evaluates before the
+manifest exists, and the end-to-end test asserts
+`manifest.createdAt <= evalReport.createdAt`.
+
+Continuation copies `problems`, `aliases`, and `nextId`, then sets:
+
+```json
+"carriedFrom": { "arm": "<source run>", "domain": "<source domain>", "into": "<target run>" }
+```
+
+Source attempts keep their provenance. Target attempts record the target domain.
+
+Two fields the paper does not define are pinned in `docs/09-sim-ledger-and-crsi.md`:
+
+- `sample` = candidate index within the round (`0..k-1`);
+- `backfilled` = carried from a source run and re-evaluated on the target without
+  being re-proposed.
+
+## Following the paper
+
+The paper is the design source for the SIM layer, not a benchmark to be cloned.
+"Copying the paper" here means porting its mechanisms and preserving its
+semantics; it does not mean reproducing its experiments, scores, or prose.
+
+**Paper:** *Self-Improvement Memory Enables Continual Recursive Self-Improvement*,
+Xin Yu, Fei Xia, Jiaqi Pan, Youbao Tang, Chengzhi Liu, Adams Yu, Sicong Jiang,
+Yanfei Chen, Lingzhou Xue, Ting Yu. arXiv:2611.18856v1, 13 Nov 2026.
+
+### Implemented faithfully
+
+| Paper | Here |
+|---|---|
+| §3.1 harness RSI: propose `C_t`, evaluate, select `H_{t+1}` | `harness-sim::round::run_round`, `harness-sim::selector` |
+| §3.2 SIM entry `m_i = (c_i, [(a_ij, o_ij, p_ij)])` | `schema/v1/harness/sim-record.schema.json`, `harness_schema::SimRecord` |
+| §3.2 only the chosen candidate is recorded, including regressions | `run_round` appends only `selected` |
+| §3.2 identical root-cause text is merged without dropping history | `merge_policy` (trimmed comparison) |
+| §3.2 predictions are recorded before evaluation and checked after | `edit-manifest.json` before evaluate; `prediction_check` |
+| §3.3 continuation carries harness + SIM across benchmark/model change | `continue_run`, `carriedFrom` |
+| App. D.1 entry matching | trimmed name, aliases for minted colliding ids |
+| App. D.2 rules 1–8 for proposer/selector | `prompts/proposer.md`, verbatim rules |
+| App. D.3 record shape | `sim-record.schema.json` + `harness_sim` |
+| App. F case P5 (premature completion, missed predictions) | `fixtures/v1/valid/sim-record.json` |
+
+The Appendix D.2 rules are reproduced verbatim in `prompts/proposer.md`:
+
+> 1. Treat entries as prior experience, with flexibility to choose a different edit.
+> 2. Check the domain, benchmark, and model behind each entry.
+> 3. Start with an existing diagnosis when it explains the current failure.
+> 4. Reuse the rationale and reassess the edit after a benchmark or model change.
+> 5. Revise, replace, or override a harness modification when new evidence warrants it.
+> 6. Revisit a tested direction only when new evidence justifies it.
+> 7. Create a new problem entry when existing diagnoses do not explain the failure.
+> 8. Give task-specific evidence more weight in similar settings and less when both benchmark and model change.
+
+### Deliberately not copied
+
+- **Hosted benchmarks.** Terminal-Bench 2.1/4, Harvey LAB, JobBench, GDPval,
+  APEX-Agents, EngDesign, Frontier-Eng are not integrated. The local scripted
+  suite is the only automated proof, and it is not a substitute.
+- **The paper's experimental matrix.** Four domains, six cross-dataset and four
+  cross-model settings, five rollouts per task, ten paired coding runs, and the
+  reported scores are not reproduced.
+- **Cold Start / Harness Transfer / Problem-Only Memory ablations.** The ledger
+  can represent all four conditions, but the experiment harness is absent.
+- **Model weights or policy training.** The policy stays fixed; this repo is the
+  harness optimizer side only.
+- **Dollar pricing and provider-specific cost accounting.** Not wired.
+- **The paper's full proposer/selector system prompts beyond App. D.2.** The
+  rules are verbatim; the surrounding operational contract is ours.
+- **The paper's `sample` string labels (`"s1"`, `"s2"`).** Our schema stores the
+  candidate index as an integer; the mapping is documented above.
+
+### Additions that are ours, not the paper's
+
+- HMP (`hmp/1.0`) as the tool wire protocol.
+- JSON Schema 2020-12 boundary objects and the fail-closed validator.
+- `edit-manifest.json`: the paper requires predictions before evaluation; the
+  manifest is our durable, fsynced embodiment of that requirement.
+- Extra eval check kinds (`toolError`, `guardDenial`, `approvalsRequired`) and
+  the scripted eval suite.
+- The inspector UI and daemon routes.
+- `/api` and CLI surfaces, exit codes, state layout.
+
+## Verification
+
+```bash
+cargo run -p xtask -- all              # 7 stages
+cargo test --workspace                 # all unit/integration tests
+cargo build --release -p harness-cli
+./target/release/sim_harn eval --split evolve
+```
+
+The negative schema check was run by adding an extra field to a valid fixture:
+`xtask schema` failed and named `additionalProperties` at `/extra`; the fixture
+was reverted. Regressions are caught by that test, not by inspection.
+
+Sandbox tests never claim isolation they do not have. If `bwrap` cannot create
+namespaces, `filesystem_isolated` is false, sandbox-required tools refuse with
+`-32006`, and isolation tests report skipped rather than passed.
+
+## Offline dependencies
+
+`Cargo.lock` is pinned to cached versions. For another machine with no network:
+
+```bash
+./tools/unpack-deps.sh dist/sim_harn-cargo-cache.tar.gz
+cargo build --offline
+```
+
+`tools/pack-deps.sh` rebuilds the bundle from the local cargo cache. The bundle
+is 11 MB / 107 `.crate` archives; it is not committed.
+
+## Repository map
+
+```text
+crates/            one crate per layer (15 including xtask)
+schema/v1/         JSON Schema 2020-12 boundary objects
+fixtures/v1/       valid and per-keyword invalid fixtures
+evals/             cases/, splits/{evolve,heldout}.json
+prompts/           proposer.md (App. D.2 verbatim)
+ui/                index.html, app.js, style.css, icon.svg
+docs/              00 architecture, 09 SIM, 11 build/verification
+tools/             pack-deps.sh, unpack-deps.sh
+xtask via crates/xtask   narrated stages
+```
+
+## Known limits
+
+- The eval suite is scripted; model-backed improvement is not automatically
+  measured. `sim_harn provider test` and `run --policy model` are manual.
+- The UI was visually checked on this host; Fedora/Ubuntu support is a packaging
+  claim (XDG paths, browser fallback), not a tested distro matrix.
+- `sim_harn run --split` records the intended split in the manifest; only `eval`
+  executes a split.
+- `sim continue` copies the ledger and records the target manifest; the first
+  target round is a separate call to `harness_sim::run_round` (there is no
+  `sim round` CLI subcommand yet), as in the paper's target RSI.
+- The root `index.html` is unrelated scratch and is left untouched.

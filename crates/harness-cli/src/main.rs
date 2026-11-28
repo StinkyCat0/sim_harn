@@ -538,7 +538,7 @@ fn sim_continue(args: &[String]) -> ExitCode {
         eprintln!("sim_harn sim continue: --from is required");
         return ExitCode::from(USING_USAGE);
     };
-    let Some(_harness) = flag(args, "--harness") else {
+    let Some(harness) = flag(args, "--harness") else {
         eprintln!("sim_harn sim continue: --harness is required");
         return ExitCode::from(USING_USAGE);
     };
@@ -546,6 +546,20 @@ fn sim_continue(args: &[String]) -> ExitCode {
     let root = match cwd() {
         Ok(root) => root,
         Err(code) => return code,
+    };
+    let harness_path = PathBuf::from(harness);
+    let digest = match harness_artifact::load(&harness_path) {
+        Ok(_) => match harness_artifact::digest_bundle(&harness_path) {
+            Ok(digest) => digest,
+            Err(error) => {
+                eprintln!("sim_harn sim continue: {error}");
+                return ExitCode::from(USING_USAGE);
+            }
+        },
+        Err(error) => {
+            eprintln!("sim_harn sim continue: {error}");
+            return ExitCode::from(USING_USAGE);
+        }
     };
     let Ok(source_run_id) = RunId::parse(source_run) else {
         eprintln!("sim_harn sim continue: `{source_run}` is not a run id");
@@ -591,6 +605,32 @@ fn sim_continue(args: &[String]) -> ExitCode {
     };
     let target_path = harness_sim::sim_path_for(&root, &target_run);
     if let Err(error) = harness_sim::save_record(&target_path, &continued) {
+        eprintln!("sim_harn sim continue: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+    let manifest = RunManifest {
+        v: 1,
+        run_id: target_run.clone(),
+        created_at: now_ms(),
+        task: format!("continued from {source_run}"),
+        domain: domain.to_string(),
+        benchmark: "local_coding_v1".into(),
+        split: Split::None,
+        policy: PolicyRef {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+        },
+        harness_digest: digest,
+        budget: Budget::default(),
+        workspace_root: root.display().to_string(),
+        parent_run_id: Some(source_run_id),
+        sim_path: Some(target_path.display().to_string()),
+    };
+    let target_run_dir = root
+        .join(".sim_harn")
+        .join("runs")
+        .join(target_run.as_str());
+    if let Err(error) = write_manifest(&target_run_dir, &manifest) {
         eprintln!("sim_harn sim continue: {error}");
         return ExitCode::from(RUN_FAILED);
     }
