@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
+use harness_protocol::ToolClient;
 use harness_schema::{
     schema_document, validate, CaseId, EditOp, FileEdit, PolicyRef, ProblemId, RunId, SimRecord,
     TraceRecord,
@@ -367,6 +369,36 @@ fn the_layers_compose_end_to_end() {
     assert_sim_schema(&target_path);
 
     std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn cli_tool_serve_speaks_hmp_on_stdio() {
+    let mut client = ToolClient::spawn(
+        env!("CARGO_BIN_EXE_sim_harn"),
+        &[
+            "tool-serve".to_string(),
+            "--provider".to_string(),
+            "echo".to_string(),
+        ],
+        &[],
+    )
+    .expect("spawn sim_harn tool-serve");
+    let info = client.initialize().expect("initialize");
+    assert_eq!(info.extension, "hmp/1.0");
+    assert_eq!(client.list_tools().expect("list").tools.len(), 2);
+    let result = client
+        .call(
+            "echo",
+            serde_json::json!({ "text": "from the child" }),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("call");
+    assert!(!result.is_error);
+    assert!(matches!(
+        &result.content[0],
+        harness_schema::ContentBlock::Text { text } if text == "from the child"
+    ));
 }
 
 #[test]

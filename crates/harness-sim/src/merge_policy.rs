@@ -1,9 +1,9 @@
 //! Merge policy: name matching is trimmed; explicit ids that collide become
 //! aliases; otherwise the ledger mints `P<nextId>` and bumps it.
 
-use harness_schema::{Attempt, CaseId, Problem, ProblemId, Provenance, SimRecord};
+use harness_schema::{CaseId, Problem, ProblemId, Provenance, SimRecord};
 
-use crate::prediction_check::attempt_id;
+use crate::attempt::build_attempt;
 use crate::problem_entry;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,27 +103,14 @@ pub fn append_attempt(
     };
 
     let problem = &mut record.problems[target_index];
-    let attempt = attempt_id(&problem.id, problem.attempts.len());
-    problem.attempts.push(Attempt {
-        attempt_id: attempt.clone(),
-        round: proposal.round,
-        sample: proposal.sample,
-        accepted: proposal.accepted,
-        backfilled: proposal.backfilled,
-        what: proposal.what.clone(),
-        files: proposal.files.clone(),
-        predicted: proposal.predicted.clone(),
-        fixed: proposal.fixed.clone(),
-        missed: proposal.missed.clone(),
-        passed: proposal.passed,
-        total: proposal.total,
-        domain: proposal.domain.clone(),
-        provenance: proposal.provenance.clone(),
-    });
+    let existing = problem.attempts.len();
+    let attempt = build_attempt(&problem.id, existing, proposal);
+    let attempt_id = attempt.attempt_id.clone();
+    problem.attempts.push(attempt);
 
     Ok(MergeOutcome {
         problem_id: record.problems[target_index].id.clone(),
-        attempt_id: attempt,
+        attempt_id,
         created_problem,
         alias,
     })

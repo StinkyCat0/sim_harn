@@ -649,7 +649,7 @@ fn provider(args: &[String]) -> ExitCode {
 }
 
 fn provider_set(args: &[String]) -> ExitCode {
-    let existing = harness_provider::resolve().map(|resolved| resolved.config);
+    let existing = harness_provider::load();
     let preset = flag(args, "--preset");
     let mut config = preset
         .and_then(ProviderConfig::from_preset)

@@ -1,6 +1,7 @@
 //! Self-Improvement Memory: ledger, merge policy, proposer, selector, rounds,
 //! and cross-run continuation.
 
+pub mod attempt;
 pub mod continue_run;
 pub mod edit_manifest_io;
 pub mod merge_policy;

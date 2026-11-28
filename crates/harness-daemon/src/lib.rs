@@ -10,7 +10,7 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use harness_provider::{presets, resolve, save, ProviderConfig, ProviderKind, ProviderView};
+use harness_provider::{load, presets, resolve, save, ProviderConfig, ProviderKind, ProviderView};
 use harness_sandbox::{Config as SandboxConfig, Sandbox};
 use harness_schema::{EvalReport, RunManifest};
 use serde::{Deserialize, Serialize};
@@ -129,7 +129,7 @@ struct ProviderInput {
 async fn provider_set(
     Json(input): Json<ProviderInput>,
 ) -> Result<Json<ProviderState>, (StatusCode, String)> {
-    let existing = resolve().map(|resolved| resolved.config);
+    let existing = load();
     let mut config = input
         .preset
         .as_deref()
