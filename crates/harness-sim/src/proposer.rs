@@ -13,6 +13,28 @@ pub struct Feedback {
     pub passed: Vec<CaseId>,
     pub score: f64,
     pub notes: String,
+    /// Each failing case with its task and the checks it failed.
+    #[serde(default)]
+    pub failures: Vec<CaseFailure>,
+}
+
+/// A failing eval case as the proposer sees it: the task the agent was given,
+/// the run status, and every check that did not pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaseFailure {
+    pub id: CaseId,
+    pub status: String,
+    pub task: String,
+    pub failed_checks: Vec<FailedCheck>,
+}
+
+/// One failed check of a failing case.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailedCheck {
+    pub id: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,7 +49,10 @@ pub struct RoundSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Candidate {
-    pub cited_problem_id: ProblemId,
+    /// The SIM problem this edit revisits; `None` when no entry explains the
+    /// failure (always so on an empty SIM) and the edit opens a new problem.
+    #[serde(default)]
+    pub cited_problem_id: Option<ProblemId>,
     /// Only set when deliberately reusing an id that SIM may alias.
     #[serde(default)]
     pub new_problem_id: Option<ProblemId>,

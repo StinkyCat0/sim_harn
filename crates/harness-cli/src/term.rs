@@ -116,6 +116,10 @@ pub enum Key {
     Right,
     Up,
     Down,
+    /// Shift/Ctrl/Alt-↑, or one line of a mouse-wheel burst.
+    ScrollUp,
+    /// Shift/Ctrl/Alt-↓, or one line of a mouse-wheel burst.
+    ScrollDown,
     Home,
     End,
     PageUp,
@@ -143,14 +147,25 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 #[derive(Default)]
 pub struct KeyDecoder {
     buf: Vec<u8>,
+    /// Scroll keys from a wheel burst, delivered before `buf`.
+    wheel: std::collections::VecDeque<Key>,
 }
 
 impl KeyDecoder {
     pub fn feed(&mut self, bytes: &[u8]) {
+        if self.buf.is_empty() {
+            if let Some((key, lines)) = wheel_burst(bytes) {
+                self.wheel.extend(std::iter::repeat_n(key, lines));
+                return;
+            }
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     pub fn next_key(&mut self) -> Option<Key> {
+        if let Some(key) = self.wheel.pop_front() {
+            return Some(key);
+        }
         loop {
             if self.buf.is_empty() {
                 return None;
@@ -178,6 +193,25 @@ impl KeyDecoder {
         self.buf.clear();
         lone_escape.then_some(Key::Escape)
     }
+}
+
+/// Terminals that turn the mouse wheel into arrow keys on the alternate
+/// screen send several per notch in one write; a key press sends one. A read
+/// holding only two or more identical ↑ or ↓ sequences is a wheel scroll:
+/// the scroll key and how many lines.
+fn wheel_burst(bytes: &[u8]) -> Option<(Key, usize)> {
+    if bytes.len() < 6 || !bytes.len().is_multiple_of(3) {
+        return None;
+    }
+    let key = match &bytes[..3] {
+        b"\x1b[A" | b"\x1bOA" => Key::ScrollUp,
+        b"\x1b[B" | b"\x1bOB" => Key::ScrollDown,
+        _ => return None,
+    };
+    bytes
+        .chunks(3)
+        .all(|chunk| chunk == &bytes[..3])
+        .then_some((key, bytes.len() / 3))
 }
 
 fn parse(buf: &[u8]) -> Parse {
@@ -261,10 +295,14 @@ fn parse_csi(buf: &[u8]) -> Parse {
             None => Parse::Incomplete,
         };
     }
-    // Modifiers (`1;5C`, `3;2~`) do not change what these keys mean here.
+    // Modifiers (`1;5C`, `3;2~`) do not change what these keys mean here,
+    // except on ↑/↓: plain arrows recall input history, modified ones scroll.
     let params = &buf[2..end];
+    let modified = params.contains(&b';');
     let first = params.split(|&byte| byte == b';').next().unwrap_or(&[]);
     let key = match (buf[end], first) {
+        (b'A', _) if modified => Key::ScrollUp,
+        (b'B', _) if modified => Key::ScrollDown,
         (b'A', _) => Key::Up,
         (b'B', _) => Key::Down,
         (b'C', _) => Key::Right,
@@ -436,6 +474,21 @@ mod tests {
                 Key::Delete
             ]
         );
+    }
+
+    #[test]
+    fn modified_arrows_and_wheel_bursts_scroll() {
+        assert_eq!(
+            decode(b"\x1b[A\x1b[1;2A\x1b[1;5B"),
+            vec![Key::Up, Key::ScrollUp, Key::ScrollDown]
+        );
+        assert_eq!(decode(b"\x1bOA"), vec![Key::Up]);
+        assert_eq!(
+            decode(b"\x1b[B\x1b[B\x1b[B"),
+            vec![Key::ScrollDown, Key::ScrollDown, Key::ScrollDown]
+        );
+        // Mixed input is typed keys, not a wheel.
+        assert_eq!(decode(b"\x1b[A\x1b[B"), vec![Key::Up, Key::Down]);
     }
 
     #[test]

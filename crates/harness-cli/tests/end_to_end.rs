@@ -89,7 +89,7 @@ impl Evaluator for FixedEvaluator {
 
 fn candidate(name: &str, id: Option<&str>, cited: &str) -> Candidate {
     Candidate {
-        cited_problem_id: ProblemId::parse(cited).unwrap(),
+        cited_problem_id: Some(ProblemId::parse(cited).unwrap()),
         new_problem_id: id.map(|id| ProblemId::parse(id).unwrap()),
         new_problem_name: name.into(),
         rationale: format!("edit for {name}"),
@@ -125,10 +125,11 @@ fn round_config(
         feedback: Feedback {
             failing: Vec::new(),
             passed: vec![CaseId::parse("edit_and_verify").unwrap()],
-            score: 100.0,
+            score: 90.0,
             notes: String::new(),
+            failures: Vec::new(),
         },
-        baseline_score: 100.0,
+        baseline_score: 90.0,
         history: Vec::new(),
         k: 1,
     }

@@ -118,8 +118,8 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn init [--id <bundleId>] [--domain <domain>]` | writes `harness/<id>/{harness.json,prompts/system.md,prompts/task.md}` and prints the digest |
 | `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
 | `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger; adopts the bundle's prompt, tools, budget, and guard policy |
-| `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies |
-| `sim_harn eval --split evolve\|heldOut` | runs the scripted suite and writes an eval report plus an index line |
+| `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies. Each round prints the kept candidate's score change, the SIM problem and rationale, the harness files it edited, and which predicted fixes held or missed |
+| `sim_harn eval --split evolve\|heldOut [--policy scripted\|model] [--harness <path>] [--repeat N]` | runs a split and writes an eval report per run plus an index line. Scripted by default; `--policy model` drives every case through the provider with the given harness, `--repeat` runs the split N times and prints per-case pass counts and failing check ids |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
 | `sim_harn sim continue --from <runId> --harness <path> --domain <domain>` | copies the ledger, sets `carriedFrom`, writes the target manifest and SIM file, prints the new run id |
@@ -207,19 +207,18 @@ completion wrapper: the model receives the assembled context, can call the
 built-in tools, and every turn is traced.
 
 ```text
-╭───────────────────────────────────────────╮
-│ ✻ sim_harn chat                           │
-│ /help for commands · Ctrl-J for a newline │
-╰───────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────╮
+│ ✻ sim_harn chat                                                      │
+│ /help for commands · ↑ recalls earlier inputs · Ctrl-J for a newline │
+╰──────────────────────────────────────────────────────────────────────╯
 
 > find why the schema test fails and fix it
 
 ● The fixture omits `simPath`; I made it optional and reran the test.
 
-  ⎿ [completed · 4 turn(s) · 6 tool call(s) · 12 step(s)]
-      ok     tool     read_file
-      ok     tool     shell
-    trace: .sim_harn/runs/run-.../trace.jsonl
+  ⎿ ✓ completed · 4 turns · 6 tool calls · 12.4s
+    changed crates/harness-schema/src/run_manifest.rs · /undo
+    SIM P1:a3 round 3 · 6/6 tool steps ok · harness unchanged since round 2 7cd4fec
 ────────────────────────────────────────────────────────────
 > _
 ────────────────────────────────────────────────────────────
@@ -232,12 +231,21 @@ branch, and the last turn's context usage against that turn's context window
 (sized per model). Your messages are cyan, the agent's green; replies render
 markdown (headings, emphasis, inline and fenced code, lists, quotes, rules,
 tables, links). `NO_COLOR` keeps bold/dim/italic only.
-Keys: Enter sends, Ctrl-J or Alt-Enter adds a newline, ↑/↓ and PgUp/PgDn
-scroll (so does the mouse wheel in terminals that map it to arrows), Esc jumps
+Keys: Enter sends, Ctrl-J or Alt-Enter adds a newline, ↑/↓ walk through
+earlier inputs (↓ past the newest brings back what you were typing; editing a
+recalled entry makes it your draft), PgUp/PgDn and Shift/Ctrl-↑/↓ scroll (so
+does the mouse wheel in terminals that map it to a burst of arrows), Esc jumps
 to the newest output, Ctrl-C twice quits. Typing `/` opens command
 suggestions: ↑/↓ select, Tab completes, Enter runs; after `/sim ` or
-`/sim-attempts ` it suggests SIM ledger ids. With stdin or stdout piped, chat
-falls back to a plain `you>` line REPL with the same commands.
+`/sim-attempts ` it suggests SIM ledger ids. Command output is colored by
+meaning (ids, paths, accepted/rejected, pass ratios). With stdin or stdout
+piped, chat falls back to a plain `you>` line REPL with the same commands.
+
+After each turn a short summary shows the status, any failed tool steps,
+changed files, and the session SIM attempt for the turn: its round, tool
+steps passed, and whether the harness digest changed since the previous
+round. Harness files the turn itself edited are listed separately, since the
+next round runs on them.
 
 - Tools operate on the current repository: `read_file`, `edit_file`,
   `write_file`, `list_dir`, `search`, `shell`.
@@ -398,7 +406,11 @@ The task text never names the checks. Reports land in
 Caveat: `EvalSuiteEvaluator` uses scripted policies, so it proves round
 ordering, selection, ledger writes, and reporting; it does not read the
 candidate harness and therefore cannot show that a prompt edit improved a model.
-The model-backed proposer/selector path is where that evidence would come from.
+That evidence comes from `sim_harn eval --policy model --harness <path>` and the
+model-backed `improve` path. `sim-lab/` is a separate project root with cases a
+strong model tends to miss without harness guidance (unread contributor docs,
+an example that passes while the test suite fails, scope discipline); its
+README walks through baseline, improve, and held-out comparison.
 
 ## Harness bundles
 
@@ -454,12 +466,17 @@ Round order is load-bearing:
 2. apply each candidate to `rounds/<n>/candidates/<i>/harness`;
 3. write and fsync `rounds/<n>/candidates/<i>/edit-manifest.json`;
 4. evaluate;
-5. select at most one;
-6. append only the chosen attempt to SIM; rejected candidates leave manifests
+5. select at most one, and keep it only if it beats the current score after
+   the edit-size penalty (`RuleSelector::utility > 0`) with zero regressions
+   against the cases that passed before; this gate applies to both selectors;
+6. append only the kept attempt to SIM; rejected candidates leave manifests
    and reports but never enter the ledger;
 7. write `rounds/<n>/outcome.json`.
 
-If nothing is selected, SIM is unchanged. `run_round` never evaluates before the
+If nothing is kept, SIM is unchanged and the next round starts from the same
+harness. The proposer sees the current content of every editable file and,
+for each failing case, its task and the failing checks with their details; it
+never sees the held-out split. `run_round` never evaluates before the
 manifest exists, and the end-to-end test asserts
 `manifest.createdAt <= evalReport.createdAt`.
 
@@ -593,9 +610,9 @@ xtask via crates/xtask   narrated stages
   It edits the repository you start it in.
 - The session SIM is a work ledger in the SIM shape (domain `interactive`), not
   the paper's harness-editing evidence. Harness rounds are the paper path.
-- The eval suite is scripted for `sim_harn eval`; `sim_harn improve` evaluates
-  candidates with the configured model policy, which is slower and costs tokens.
-  `provider test` and chat are the manual provider checks.
+- `sim_harn eval` is scripted unless `--policy model` is given; model eval and
+  `sim_harn improve` run every case through the provider, which is slower and
+  costs tokens. `provider test` and chat are the manual provider checks.
 - A real provider was exercised on this host for chat and `improve` (model
   eval and proposer); no hosted benchmark was run, so the reported scores are
   local-suite scores only.

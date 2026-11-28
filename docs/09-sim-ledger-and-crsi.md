@@ -70,9 +70,9 @@ flowchart LR
   B --> C[apply each to<br/>rounds/n/candidates/i/harness]
   C --> D[write + fsync<br/>edit-manifest.json]
   D --> E[evaluate on evolve split]
-  E --> F[select at most one]
-  F -->|chosen| G[append one attempt<br/>save sim atomically]
-  F -->|none| H[sim unchanged]
+  E --> F[select at most one<br/>keep gate: utility > 0,<br/>no regressions]
+  F -->|kept| G[append one attempt<br/>save sim atomically]
+  F -->|none or gated out| H[sim unchanged]
   G --> I[rounds/n/outcome.json]
   H --> I
 ```
@@ -81,8 +81,9 @@ Two invariants are structural, not conventional:
 
 - A manifest exists and is durable **before** the evaluation that can score it.
   A score without a prior manifest is not evidence.
-- Only the chosen candidate is recorded. Rejected candidates keep their
-  manifests and eval reports under `rounds/<n>/`, but never enter SIM.
+- Only the kept candidate is recorded. Rejected candidates — including a
+  selector's pick that fails the keep gate — keep their manifests and eval
+  reports under `rounds/<n>/`, but never enter SIM.
 
 `EvalSuiteEvaluator` uses the deterministic scripted evolve suite. It proves
 the ordering, selection, and ledger mechanics; it does not read the candidate
@@ -111,3 +112,10 @@ Appendix D.2 rules 1–8 verbatim and then states the JSON output contract.
 `RuleSelector` maximizes `score − baseline − 0.5·filesChanged −
 2.0·regressions`; ties keep the earliest candidate. `ModelSelector` asks the
 model for an index and falls back to the rule.
+
+Either selector's pick then passes a keep gate in `run_round`: it is kept only
+if its rule utility is strictly positive (it beats the baseline after the edit
+cost) and it has zero regressions (no case in the feedback's `passed` list now
+fails). A pick that fails the gate is treated as no selection: `outcome.json`
+records `selected: null` and `simChanged: false`, no attempt is appended, and
+the base harness for the next round stays unchanged.

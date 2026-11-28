@@ -13,7 +13,7 @@ pub use case_runner::{run_case, run_case_with_harness, CaseOutcome, CasePolicy, 
 pub use eval_case::load as load_case;
 pub use score_aggregation::score;
 pub use split::SplitName;
-pub use suite::{run_split, run_split_with_harness};
+pub use suite::{run_split, run_split_observed, run_split_with_harness, CaseEvent};
 
 #[cfg(test)]
 mod tests;

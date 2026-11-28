@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use harness_schema::{CaseResult, EvalReport, RunId};
+use harness_schema::{CaseId, CaseResult, EvalReport, RunId};
 
 use crate::case_runner::{self, CasePolicy};
 use crate::eval_case;
@@ -28,6 +28,21 @@ pub fn run_split(
     run_split_with_harness(project_root, split, None, policies)
 }
 
+/// A case starting or finishing inside a split run, for callers that report
+/// progress while a slow (model-driven) split is running.
+pub enum CaseEvent<'a> {
+    Started {
+        index: usize,
+        total: usize,
+        id: &'a CaseId,
+    },
+    Finished {
+        index: usize,
+        total: usize,
+        result: &'a CaseResult,
+    },
+}
+
 /// Same as `run_split`, but every case executes through the given harness
 /// bundle when one is supplied.
 pub fn run_split_with_harness(
@@ -36,12 +51,25 @@ pub fn run_split_with_harness(
     harness: Option<&Path>,
     policies: &dyn CasePolicy,
 ) -> std::io::Result<EvalReport> {
+    run_split_observed(project_root, split, harness, policies, &mut |_| {})
+}
+
+/// `run_split_with_harness`, calling `observe` as each case starts and finishes.
+pub fn run_split_observed(
+    project_root: &Path,
+    split: SplitName,
+    harness: Option<&Path>,
+    policies: &dyn CasePolicy,
+    observe: &mut dyn FnMut(CaseEvent<'_>),
+) -> std::io::Result<EvalReport> {
     let started = Instant::now();
     let ids = split::load(project_root, split)?;
     let suite_run_id = new_run_id();
     let mut cases: Vec<CaseResult> = Vec::with_capacity(ids.len());
+    let total = ids.len();
 
     for (index, id) in ids.iter().enumerate() {
+        observe(CaseEvent::Started { index, total, id });
         let case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
         let run_id = new_run_id();
         let policy = policies.for_case(&case);
@@ -53,6 +81,11 @@ pub fn run_split_with_harness(
             harness,
             policy,
         )?;
+        observe(CaseEvent::Finished {
+            index,
+            total,
+            result: &outcome.result,
+        });
         cases.push(outcome.result);
     }
 

@@ -13,6 +13,7 @@ use harness_daemon::{ChatError, ChatOutcome};
 
 use crate::chat::{self, Command, CommandSpec, COMMANDS};
 use crate::markdown;
+use crate::rich::{self, Rich, Tone};
 use crate::term::{self, Key, KeyDecoder, Screen};
 use crate::RUN_FAILED;
 
@@ -22,9 +23,8 @@ const SPINNER: [char; 6] = ['·', '✢', '✳', '✶', '✻', '✽'];
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Most autocomplete rows shown at once; the popup scrolls past this.
 const POPUP_ROWS: usize = 6;
-const KEYS_HELP: &str =
-    "keys: Enter send · Tab complete · Ctrl-J newline · ↑/↓ PgUp/PgDn scroll · \
-Esc jump to bottom · Ctrl-L redraw · Ctrl-C twice to quit";
+const KEYS_HELP: &str = "keys: Enter send · Tab complete · Ctrl-J newline · ↑/↓ earlier inputs · \
+PgUp/PgDn or Shift-↑/↓ scroll · Esc jump to bottom · Ctrl-L redraw · Ctrl-C twice to quit";
 
 pub fn run(root: PathBuf, harness: Option<String>, session: Option<String>) -> ExitCode {
     let screen = match Screen::enter() {
@@ -60,12 +60,14 @@ struct Theme {
     heading: &'static str,
     link: &'static str,
     reset: &'static str,
+    /// Styles for command output and turn summaries.
+    tones: rich::Palette,
 }
 
 impl Theme {
     /// `NO_COLOR` drops hues but keeps bold and dim so roles stay distinct.
     fn detect() -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let no_color = rich::no_color();
         if no_color {
             return Self {
                 user: "\x1b[1m",
@@ -81,6 +83,7 @@ impl Theme {
                 heading: "\x1b[1m",
                 link: "\x1b[4m",
                 reset: "\x1b[0m",
+                tones: rich::Palette::new(true),
             };
         }
         Self {
@@ -97,6 +100,7 @@ impl Theme {
             heading: "\x1b[1;38;5;173m",
             link: "\x1b[4;36m",
             reset: "\x1b[0m",
+            tones: rich::Palette::new(false),
         }
     }
 
@@ -121,7 +125,9 @@ enum Entry {
     User(String),
     Assistant(String),
     Note(String),
-    Summary(String),
+    /// Slash-command output.
+    Output(Rich),
+    Summary(Rich),
     Error(String),
 }
 
@@ -142,7 +148,9 @@ impl Transcript {
             Entry::User(text) => Entry::User(term::sanitize(&text)),
             Entry::Assistant(text) => Entry::Assistant(term::sanitize(text.trim())),
             Entry::Note(text) => Entry::Note(term::sanitize(&text)),
-            Entry::Summary(text) => Entry::Summary(term::sanitize(&text)),
+            // `Rich` sanitizes every span as it is built.
+            Entry::Output(rich) => Entry::Output(rich),
+            Entry::Summary(rich) => Entry::Summary(rich),
             Entry::Error(text) => Entry::Error(term::sanitize(&text)),
         });
     }
@@ -186,9 +194,10 @@ fn render_entry(entry: &Entry, width: usize, theme: &Theme, out: &mut Vec<String
             }
         }
         Entry::Note(text) => gutter(out, text, width, "  ", theme.dim, reset),
-        Entry::Summary(text) => {
+        Entry::Output(rich) => styled(out, rich, width, "  ", theme),
+        Entry::Summary(rich) => {
             let marker = format!("{}  ⎿ {reset}", theme.dim);
-            gutter(out, text, width, &marker, theme.dim, reset);
+            styled(out, rich, width, &marker, theme);
         }
         Entry::Error(text) => {
             let marker = format!("{}✗ {reset}", theme.error);
@@ -211,6 +220,21 @@ fn gutter(out: &mut Vec<String>, text: &str, width: usize, marker: &str, style: 
             first = false;
             out.push(format!("{lead}{style}{row}{reset}"));
         }
+    }
+}
+
+/// Styled rows beside a marker on the first row; later rows indent to match.
+fn styled(out: &mut Vec<String>, rich: &Rich, width: usize, marker: &str, theme: &Theme) {
+    let marker_width = term::str_width(&strip_escapes(marker));
+    let body = width.saturating_sub(marker_width).max(1);
+    let indent = " ".repeat(marker_width);
+    let rows = rich.rows(body, &theme.tones);
+    if rows.is_empty() {
+        out.push(marker.to_string());
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        let lead = if index == 0 { marker } else { &indent };
+        out.push(format!("{lead}{row}"));
     }
 }
 
@@ -358,6 +382,25 @@ impl Input {
             cursor = (rows.len() - 1, column);
         }
         (rows, cursor)
+    }
+}
+
+/// ↑/↓ through earlier inputs, shell style. Editing a recalled entry makes it
+/// the draft again.
+#[derive(Default)]
+struct Recall {
+    /// History entry shown in the input; `None` while editing a draft.
+    index: Option<usize>,
+    /// What was typed before browsing; ↓ past the newest entry restores it.
+    draft: String,
+    /// `Input::revision` right after the last recall.
+    revision: u64,
+}
+
+impl Recall {
+    /// The history entry the input still shows unedited.
+    fn showing(&self, revision: u64) -> Option<usize> {
+        self.index.filter(|_| self.revision == revision)
     }
 }
 
@@ -576,6 +619,7 @@ struct App {
     quit_armed: Option<Instant>,
     clear_screen: bool,
     completion: Completion,
+    recall: Recall,
 }
 
 impl App {
@@ -601,6 +645,7 @@ impl App {
             quit_armed: None,
             clear_screen: false,
             completion: Completion::default(),
+            recall: Recall::default(),
         };
         app.welcome();
         app
@@ -610,7 +655,7 @@ impl App {
         let mut lines = vec![
             "✻ sim_harn chat".to_string(),
             String::new(),
-            "/help for commands · Ctrl-J for a newline".to_string(),
+            "/help for commands · ↑ recalls earlier inputs · Ctrl-J for a newline".to_string(),
             format!("cwd: {}", self.status.folder),
         ];
         if self.status.model.is_none() {
@@ -679,6 +724,11 @@ impl App {
         let flow = self.handle_key(key);
         if self.input.revision != revision {
             self.refresh_completion(true);
+            // A recalled `/command` is history to send again, not a command
+            // being typed: keep ↑/↓ on history rather than the popup.
+            if self.recall.showing(self.input.revision).is_some() {
+                self.completion.dismissed = true;
+            }
         }
         flow
     }
@@ -728,8 +778,10 @@ impl App {
             Key::Right => self.input.cursor = (self.input.cursor + 1).min(self.input.text.len()),
             Key::Home => self.input.cursor = 0,
             Key::End => self.input.cursor = self.input.text.len(),
-            Key::Up => self.scroll += 1,
-            Key::Down => self.scroll = self.scroll.saturating_sub(1),
+            Key::Up => self.recall(true),
+            Key::Down => self.recall(false),
+            Key::ScrollUp => self.scroll += 1,
+            Key::ScrollDown => self.scroll = self.scroll.saturating_sub(1),
             Key::PageUp => self.scroll += page,
             Key::PageDown => self.scroll = self.scroll.saturating_sub(page),
             Key::Escape => self.scroll = 0,
@@ -754,6 +806,41 @@ impl App {
             let completion = item.completion.clone();
             self.input.set(&completion);
         }
+    }
+
+    /// Show the next older (or newer) history entry, skipping ones equal to
+    /// the current input so repeats cost one key press. ↓ past the newest
+    /// entry puts the draft back.
+    fn recall(&mut self, older: bool) {
+        let entries = self.state.history.entries();
+        let browsing = self.recall.showing(self.input.revision);
+        let current = self.input.string();
+        let next = if older {
+            (0..browsing.unwrap_or(entries.len()))
+                .rev()
+                .find(|&index| entries[index] != current)
+        } else {
+            let Some(index) = browsing else {
+                return;
+            };
+            (index + 1..entries.len()).find(|&index| entries[index] != current)
+        };
+        match next {
+            Some(index) => {
+                if browsing.is_none() {
+                    self.recall.draft = current;
+                }
+                self.recall.index = Some(index);
+                self.input.set(&entries[index]);
+            }
+            None if older => return,
+            None => {
+                self.recall.index = None;
+                let draft = std::mem::take(&mut self.recall.draft);
+                self.input.set(&draft);
+            }
+        }
+        self.recall.revision = self.input.revision;
     }
 
     /// Recompute suggestions for the current input. `reset` starts a fresh
@@ -784,6 +871,7 @@ impl App {
         if raw.is_empty() {
             return Flow::Continue;
         }
+        self.recall = Recall::default();
         self.scroll = 0;
         let expanded = match self.state.history.expand(raw) {
             Ok(prompt) => prompt,
@@ -804,14 +892,12 @@ impl App {
                 self.welcome();
                 self.transcript.push(Entry::Note("new session".into()));
             }
-            Command::Output(output) => {
+            Command::Output(mut output) => {
                 self.transcript.push(Entry::User(prompt.to_string()));
-                let output = if prompt == "/help" {
-                    format!("{output}\n{KEYS_HELP}")
-                } else {
-                    output
-                };
-                self.transcript.push(Entry::Note(output));
+                if prompt == "/help" {
+                    output.newline().push(Tone::Dim, KEYS_HELP);
+                }
+                self.transcript.push(Entry::Output(output));
             }
             Command::Prompt => {
                 self.transcript.push(Entry::User(prompt.to_string()));
@@ -855,8 +941,8 @@ impl App {
                     Some(text) => self.transcript.push(Entry::Assistant(text.clone())),
                     None => self.transcript.push(Entry::Note(outcome.reason.clone())),
                 }
-                let summary = chat::turn_summary(&outcome).join("\n");
-                self.transcript.push(Entry::Summary(summary));
+                self.transcript
+                    .push(Entry::Summary(chat::turn_summary(&outcome)));
             }
             Ok(Err(error)) => self.transcript.push(Entry::Error(error.to_string())),
             Err(_) => self

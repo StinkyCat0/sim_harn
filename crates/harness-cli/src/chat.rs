@@ -10,6 +10,7 @@ use harness_daemon::{ChatError, ChatOutcome};
 use harness_schema::ids::CaseId;
 use harness_schema::SimRecord;
 
+use crate::rich::{ratio_tone, Palette, Rich, Tone};
 use crate::{chat_tui, cwd, flag, RUN_FAILED};
 
 /// Newest entries kept in `<root>/.sim_harn/chat_history`.
@@ -211,26 +212,39 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 /// `/help` text generated from `COMMANDS`.
-fn help_text() -> String {
-    use std::fmt::Write as _;
+fn help_text() -> Rich {
     let usage = |spec: &CommandSpec| {
         if spec.args.is_empty() {
-            spec.name.to_string()
+            spec.name.len()
         } else {
-            format!("{} {}", spec.name, spec.args)
+            spec.name.len() + 1 + spec.args.len()
         }
     };
-    let column = COMMANDS
-        .iter()
-        .map(|spec| usage(spec).len())
-        .max()
-        .unwrap_or(0);
-    let mut out = String::from("commands:\n");
+    let column = COMMANDS.iter().map(usage).max().unwrap_or(0);
+    let mut out = Rich::default();
+    out.push(Tone::Heading, "commands:");
     for spec in COMMANDS {
-        let _ = writeln!(out, "  {:<column$}  {}", usage(spec), spec.about);
+        out.newline()
+            .push(Tone::Plain, "  ")
+            .push(Tone::Accent, spec.name);
+        if !spec.args.is_empty() {
+            out.push(Tone::Plain, " ").push(Tone::Dim, spec.args);
+        }
+        out.push(Tone::Plain, " ".repeat(column - usage(spec) + 2))
+            .push(Tone::Plain, spec.about);
     }
-    out.push_str("`!!` repeats the last input and `!N` repeats history entry N.\n");
-    out.push_str("anything else is sent to the agent with tools enabled.");
+    out.newline().push(
+        Tone::Dim,
+        "`!!` repeats the last input and `!N` repeats history entry N.\n\
+         anything else is sent to the agent with tools enabled.",
+    );
+    out
+}
+
+/// One span of output in `tone`.
+fn says(tone: Tone, text: impl AsRef<str>) -> Rich {
+    let mut out = Rich::default();
+    out.push(tone, text);
     out
 }
 
@@ -278,7 +292,7 @@ pub fn run(args: &[String]) -> ExitCode {
 pub enum Command {
     Exit,
     NewSession,
-    Output(String),
+    Output(Rich),
     /// Not a command: send it to the agent.
     Prompt,
 }
@@ -300,71 +314,102 @@ pub fn command(input: &str, root: &Path, state: &mut ChatState) -> Command {
             state.last_files.clear();
             Command::NewSession
         }
-        "/session" => Command::Output(state.session.as_deref().unwrap_or("(not started)").into()),
+        "/session" => Command::Output(match state.session.as_deref() {
+            Some(id) => says(Tone::Id, id),
+            None => says(Tone::Dim, "(not started)"),
+        }),
         "/sim" | "/sim-attempts" => {
             let Some(id) = arg.or(state.session.as_deref()) else {
-                return Command::Output("no session yet; pass a ledger id (see /sim-list)".into());
+                return Command::Output(says(
+                    Tone::Warn,
+                    "no session yet; pass a ledger id (see /sim-list)",
+                ));
             };
             if id.contains('/') || id.contains('\\') || id.contains("..") {
-                return Command::Output(format!("invalid ledger id `{id}`"));
+                return Command::Output(says(Tone::Bad, format!("invalid ledger id `{id}`")));
             }
             let path = sim_dir(root).join(format!("{id}.json"));
             Command::Output(match harness_sim::load_record(&path) {
                 Ok(record) if name == "/sim" => sim_overview(id, &record),
                 Ok(record) => sim_attempts(id, &record),
-                Err(error) => format!("no SIM ledger `{id}`: {error}"),
+                Err(error) => says(Tone::Bad, format!("no SIM ledger `{id}`: {error}")),
             })
         }
         "/sim-list" => Command::Output(sim_list(root, state.session.as_deref())),
         "/history" => {
-            use std::fmt::Write as _;
             let entries = state.history.entries();
             let start = entries.len().saturating_sub(20);
-            let mut out = String::new();
+            let mut out = Rich::default();
             for (index, entry) in entries.iter().enumerate().skip(start) {
-                let _ = writeln!(out, "{:>4}  {entry}", index + 1);
+                if index > start {
+                    out.newline();
+                }
+                out.push(Tone::Dim, format!("{:>4}  ", index + 1));
+                out.push(
+                    if entry.starts_with('/') {
+                        Tone::Accent
+                    } else {
+                        Tone::Plain
+                    },
+                    entry,
+                );
             }
-            Command::Output(out.trim_end_matches('\n').to_string())
+            Command::Output(out)
         }
         "/approve" => {
             let Some(id) = state.session.as_deref() else {
-                return Command::Output("no session yet".into());
+                return Command::Output(says(Tone::Warn, "no session yet"));
             };
             let Some(prefix) = arg else {
-                return Command::Output("usage: /approve <tool name or command prefix>".into());
+                return Command::Output(says(
+                    Tone::Warn,
+                    "usage: /approve <tool name or command prefix>",
+                ));
             };
             Command::Output(
                 match harness_daemon::chat::approve_session(root, id, prefix) {
-                    Ok(grants) => format!(
-                    "approved {prefix:?}; grants: {grants:?}\nresend the request to use the grant"
-                ),
-                    Err(error) => format!("approve failed: {error}"),
+                    Ok(grants) => {
+                        let mut out = says(Tone::Good, "approved ");
+                        out.push(Tone::Code, format!("{prefix:?}"))
+                            .push(Tone::Dim, "; grants: ")
+                            .push(Tone::Code, format!("{grants:?}"))
+                            .newline()
+                            .push(Tone::Dim, "resend the request to use the grant");
+                        out
+                    }
+                    Err(error) => says(Tone::Bad, format!("approve failed: {error}")),
                 },
             )
         }
         "/undo" => {
             let Some(id) = state.session.as_deref() else {
-                return Command::Output("no session yet".into());
+                return Command::Output(says(Tone::Warn, "no session yet"));
             };
             match harness_daemon::chat::undo_session(root, id) {
                 Ok(snapshot) => {
                     state.last_files.clear();
-                    Command::Output(format!("restored snapshot {snapshot}"))
+                    let mut out = says(Tone::Good, "restored snapshot ");
+                    out.push(Tone::Id, snapshot);
+                    Command::Output(out)
                 }
-                Err(error) => Command::Output(format!("undo failed: {error}")),
+                Err(error) => Command::Output(says(Tone::Bad, format!("undo failed: {error}"))),
             }
         }
         "/files" => Command::Output(if state.last_files.is_empty() {
-            "no file changes recorded in the last turn".into()
+            says(Tone::Dim, "no file changes recorded in the last turn")
         } else {
-            state.last_files.join("\n")
+            says(Tone::Code, state.last_files.join("\n"))
         }),
         "/model" => Command::Output(match harness_provider::resolve() {
-            Some(resolved) => format!(
-                "{:?} · {} · {}",
-                resolved.config.kind, resolved.config.model, resolved.config.base_url
-            ),
-            None => "no provider configured".into(),
+            Some(resolved) => {
+                let mut out = says(Tone::Accent, format!("{:?}", resolved.config.kind));
+                out.sep()
+                    .push(Tone::Plain, &resolved.config.model)
+                    .sep()
+                    .push(Tone::Dim, &resolved.config.base_url);
+                out
+            }
+            None => says(Tone::Warn, "no provider configured"),
         }),
         _ => Command::Prompt,
     }
@@ -384,57 +429,71 @@ fn verdict(accepted: bool) -> &'static str {
     }
 }
 
+fn verdict_tone(accepted: bool) -> Tone {
+    if accepted {
+        Tone::Good
+    } else {
+        Tone::Bad
+    }
+}
+
 /// `/sim`: counts, carry-over, aliases, and one line per problem.
-fn sim_overview(id: &str, record: &SimRecord) -> String {
-    use std::fmt::Write as _;
-    let mut out = format!("SIM {id}\n");
-    let _ = writeln!(
-        out,
-        "nextId {} · {} problem(s) · {} alias(es)",
-        record.next_id,
-        record.problems.len(),
-        record.aliases.len()
-    );
+fn sim_overview(id: &str, record: &SimRecord) -> Rich {
+    let mut out = says(Tone::Heading, "SIM ");
+    out.push(Tone::Id, id).newline();
+    out.push(Tone::Label, "nextId ")
+        .push(Tone::Plain, record.next_id.to_string())
+        .sep()
+        .push(Tone::Plain, format!("{} problem(s)", record.problems.len()))
+        .sep()
+        .push(Tone::Plain, format!("{} alias(es)", record.aliases.len()));
     if let Some(carried) = &record.carried_from {
-        let _ = writeln!(
-            out,
-            "carried from: arm {} · domain {} → {}",
-            carried.arm, carried.domain, carried.into
-        );
+        out.newline()
+            .push(Tone::Label, "carried from: ")
+            .push(Tone::Plain, format!("arm {}", carried.arm))
+            .sep()
+            .push(Tone::Plain, format!("domain {}", carried.domain))
+            .push(Tone::Dim, " → ")
+            .push(Tone::Id, carried.into.to_string());
     }
     if !record.aliases.is_empty() {
-        let aliases: Vec<String> = record
-            .aliases
-            .iter()
-            .map(|(from, to)| format!("{from} → {to}"))
-            .collect();
-        let _ = writeln!(out, "aliases: {}", aliases.join(" · "));
+        out.newline().push(Tone::Label, "aliases: ");
+        for (index, (from, to)) in record.aliases.iter().enumerate() {
+            if index > 0 {
+                out.sep();
+            }
+            out.push(Tone::Id, from.to_string())
+                .push(Tone::Dim, " → ")
+                .push(Tone::Id, to.to_string());
+        }
     }
     if record.problems.is_empty() {
-        out.push_str("no problems recorded");
+        out.newline().push(Tone::Dim, "no problems recorded");
         return out;
     }
     for problem in &record.problems {
-        let _ = write!(
-            out,
-            "{}  {}  (opened round {}) · {} attempt(s)",
-            problem.id,
-            problem.name,
-            problem.opened_round,
-            problem.attempts.len()
-        );
-        if let Some(latest) = problem.attempts.last() {
-            let _ = write!(
-                out,
-                " · latest: {} {}/{}",
-                verdict(latest.accepted),
-                latest.passed,
-                latest.total
+        out.newline()
+            .push(Tone::Id, problem.id.as_str())
+            .push(Tone::Plain, format!("  {}", problem.name))
+            .push(
+                Tone::Dim,
+                format!(
+                    "  (opened round {}) · {} attempt(s)",
+                    problem.opened_round,
+                    problem.attempts.len()
+                ),
             );
+        if let Some(latest) = problem.attempts.last() {
+            out.push(Tone::Dim, " · latest: ")
+                .push(verdict_tone(latest.accepted), verdict(latest.accepted))
+                .push(Tone::Plain, " ")
+                .push(
+                    ratio_tone(latest.passed, latest.total),
+                    format!("{}/{}", latest.passed, latest.total),
+                );
         }
-        out.push('\n');
     }
-    out.trim_end().to_string()
+    out
 }
 
 /// Longest `what:` line `/sim-attempts` prints, in chars, including the `…`.
@@ -443,7 +502,7 @@ const WHAT_MAX_CHARS: usize = 160;
 /// Collapses every whitespace run (newlines included) to one space and cuts
 /// at `max` chars, ending in `…` when cut. Chat replies stored as `what` are
 /// whole multi-line markdown answers; a listing needs one line.
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max {
         return collapsed;
@@ -455,135 +514,285 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// `/sim-attempts`: every attempt of every problem with its evidence and provenance.
-fn sim_attempts(id: &str, record: &SimRecord) -> String {
-    use std::fmt::Write as _;
-    let mut out = format!("SIM {id}\n");
+fn sim_attempts(id: &str, record: &SimRecord) -> Rich {
+    let mut out = says(Tone::Heading, "SIM ");
+    out.push(Tone::Id, id);
     if record.problems.is_empty() {
-        out.push_str("no problems recorded");
+        out.newline().push(Tone::Dim, "no problems recorded");
         return out;
     }
     for problem in &record.problems {
-        let _ = writeln!(
-            out,
-            "{}  {}  (opened round {})",
-            problem.id, problem.name, problem.opened_round
-        );
-        for attempt in &problem.attempts {
-            let backfilled = if attempt.backfilled {
-                " · backfilled"
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "  {}  round {} · sample {} · {}{backfilled} · passed {}/{} · domain {}",
-                attempt.attempt_id,
-                attempt.round,
-                attempt.sample,
-                verdict(attempt.accepted),
-                attempt.passed,
-                attempt.total,
-                attempt.domain
+        out.newline()
+            .push(Tone::Id, problem.id.as_str())
+            .push(Tone::Plain, format!("  {}", problem.name))
+            .push(
+                Tone::Dim,
+                format!("  (opened round {})", problem.opened_round),
             );
-            let cases = |label: &str, ids: &[CaseId], out: &mut String| {
+        for attempt in &problem.attempts {
+            out.newline()
+                .push(Tone::Plain, "  ")
+                .push(Tone::Id, attempt.attempt_id.as_str())
+                .push(
+                    Tone::Dim,
+                    format!("  round {} · sample {} · ", attempt.round, attempt.sample),
+                )
+                .push(verdict_tone(attempt.accepted), verdict(attempt.accepted));
+            if attempt.backfilled {
+                out.sep().push(Tone::Warn, "backfilled");
+            }
+            out.push(Tone::Dim, " · passed ")
+                .push(
+                    ratio_tone(attempt.passed, attempt.total),
+                    format!("{}/{}", attempt.passed, attempt.total),
+                )
+                .push(Tone::Dim, " · domain ")
+                .push(Tone::Plain, &attempt.domain);
+            for (label, ids, tone) in [
+                ("predicted", &attempt.predicted, Tone::Id),
+                ("fixed", &attempt.fixed, Tone::Good),
+                ("missed", &attempt.missed, Tone::Bad),
+            ] {
                 if !ids.is_empty() {
                     let ids: Vec<&str> = ids.iter().map(CaseId::as_str).collect();
-                    let _ = writeln!(out, "    {label}: {}", ids.join(", "));
+                    out.newline()
+                        .push(Tone::Label, format!("    {label}: "))
+                        .push(tone, ids.join(", "));
                 }
-            };
-            cases("predicted", &attempt.predicted, &mut out);
-            cases("fixed", &attempt.fixed, &mut out);
-            cases("missed", &attempt.missed, &mut out);
+            }
             let what = one_line(&attempt.what, WHAT_MAX_CHARS);
             if !what.is_empty() {
-                let _ = writeln!(out, "    what: {what}");
+                out.newline()
+                    .push(Tone::Label, "    what: ")
+                    .push(Tone::Plain, what);
             }
             if !attempt.files.is_empty() {
-                let _ = writeln!(out, "    files: {}", attempt.files.join(", "));
+                out.newline()
+                    .push(Tone::Label, "    files: ")
+                    .push(Tone::Code, attempt.files.join(", "));
             }
             let provenance = &attempt.provenance;
-            let _ = writeln!(
-                out,
-                "    run: {} · {}/{} · round {}",
-                provenance.run_id,
-                provenance.policy.provider,
-                provenance.policy.model,
-                provenance.round
-            );
+            out.newline()
+                .push(Tone::Label, "    run: ")
+                .push(Tone::Id, provenance.run_id.as_str())
+                .push(
+                    Tone::Dim,
+                    format!(
+                        " · {}/{} · round {}",
+                        provenance.policy.provider, provenance.policy.model, provenance.round
+                    ),
+                );
         }
     }
-    out.trim_end().to_string()
+    out
 }
 
 /// `/sim-list`: every ledger on disk with problem and attempt counts.
-fn sim_list(root: &Path, session: Option<&str>) -> String {
-    use std::fmt::Write as _;
+fn sim_list(root: &Path, session: Option<&str>) -> Rich {
     let ids = sim_ids(root);
     if ids.is_empty() {
-        return "no SIM ledgers yet under .sim_harn/sim".into();
+        return says(Tone::Dim, "no SIM ledgers yet under .sim_harn/sim");
     }
-    let mut out = String::new();
-    for id in &ids {
-        let mine = if session == Some(id.as_str()) {
-            " (this session)"
-        } else {
-            ""
-        };
+    let mut out = Rich::default();
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            out.newline();
+        }
+        out.push(Tone::Id, id);
         match harness_sim::load_record(&sim_dir(root).join(format!("{id}.json"))) {
             Ok(record) => {
                 let attempts: usize = record.problems.iter().map(|p| p.attempts.len()).sum();
-                let _ = writeln!(
-                    out,
-                    "{id} · {} problem(s) · {attempts} attempt(s){mine}",
-                    record.problems.len()
+                out.push(
+                    Tone::Dim,
+                    format!(
+                        " · {} problem(s) · {attempts} attempt(s)",
+                        record.problems.len()
+                    ),
                 );
             }
             Err(_) => {
-                let _ = writeln!(out, "{id} (unreadable){mine}");
+                out.push(Tone::Bad, " (unreadable)");
             }
         }
+        if session == Some(id.as_str()) {
+            out.push(Tone::Accent, " (this session)");
+        }
     }
-    out.trim_end().to_string()
+    out
 }
 
-/// Status, counts, guarded steps, and where the trace and SIM landed.
-pub fn turn_summary(outcome: &ChatOutcome) -> Vec<String> {
-    let failed = outcome.steps.iter().filter(|step| !step.ok).count();
-    let mut lines = vec![format!(
-        "[{} · {} turn(s) · {} tool call(s) · {} step(s){}]",
-        outcome.status,
-        outcome.turns,
-        outcome.tool_calls,
-        outcome.steps.len(),
-        if failed == 0 {
-            String::new()
-        } else {
-            format!(" · {failed} failed")
+/// Most failed steps and changed files a turn summary names before `+N more`.
+const SUMMARY_LIST: usize = 3;
+
+/// `1 turn`, `2 turns`.
+fn plural(count: impl Into<u64>, word: &str) -> String {
+    match count.into() {
+        1 => format!("1 {word}"),
+        count => format!("{count} {word}s"),
+    }
+}
+
+/// `a, b, c +2 more` in `tone`.
+fn short_list<S: AsRef<str>>(out: &mut Rich, items: &[S], tone: Tone) {
+    for (index, item) in items.iter().take(SUMMARY_LIST).enumerate() {
+        if index > 0 {
+            out.push(Tone::Dim, ", ");
         }
-    )];
-    for step in &outcome.steps {
-        if matches!(step.kind.as_str(), "tool" | "guard" | "verify") {
-            lines.push(format!(
-                "  {:<6} {:<8} {}",
-                if step.ok { "ok" } else { "FAIL" },
-                step.kind,
-                step.label
-            ));
+        out.push(tone, item);
+    }
+    if items.len() > SUMMARY_LIST {
+        out.push(Tone::Dim, format!(" +{} more", items.len() - SUMMARY_LIST));
+    }
+}
+
+/// `sha256:7cd4fec2…` → `7cd4fec`.
+fn short_digest(digest: &str) -> &str {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    hex.get(..7).unwrap_or(hex)
+}
+
+/// A finished turn in a few lines: outcome, failed steps, changed files, and
+/// what the session SIM recorded, including whether the harness changed.
+pub fn turn_summary(outcome: &ChatOutcome) -> Rich {
+    let ledger = harness_sim::load_record(Path::new(&outcome.sim_path)).ok();
+    summarize_turn(outcome, ledger.as_ref())
+}
+
+fn summarize_turn(outcome: &ChatOutcome, ledger: Option<&SimRecord>) -> Rich {
+    let (mark, tone) = match outcome.status.as_str() {
+        "completed" => ("✓", Tone::Good),
+        "error" => ("✗", Tone::Bad),
+        _ => ("■", Tone::Warn),
+    };
+    let mut out = says(tone, format!("{mark} {}", outcome.status.replace('_', " ")));
+    let seconds = outcome.duration_ms as f64 / 1000.0;
+    out.push(
+        Tone::Dim,
+        format!(
+            " · {} · {} · {seconds:.1}s",
+            plural(outcome.turns, "turn"),
+            plural(outcome.tool_calls, "tool call")
+        ),
+    );
+    let failed: Vec<_> = outcome
+        .steps
+        .iter()
+        .filter(|step| !step.ok && matches!(step.kind.as_str(), "tool" | "guard" | "verify"))
+        .collect();
+    if !failed.is_empty() {
+        out.sep()
+            .push(Tone::Bad, format!("{} failed", failed.len()));
+    }
+    if outcome.blocked > 0 {
+        out.sep()
+            .push(Tone::Warn, format!("{} blocked", outcome.blocked));
+    }
+    if outcome.approvals_required > 0 {
+        out.sep()
+            .push(
+                Tone::Warn,
+                format!("{} awaiting approval ", outcome.approvals_required),
+            )
+            .push(Tone::Accent, "/approve");
+    }
+    for step in failed.iter().take(SUMMARY_LIST) {
+        out.newline()
+            .push(Tone::Bad, "✗ ")
+            .push(Tone::Label, &step.label);
+        let detail = one_line(&step.detail, 80);
+        if !detail.is_empty() {
+            out.push(Tone::Dim, format!("  {detail}"));
         }
     }
-    lines.push(format!("trace: {}", outcome.trace_path));
-    lines.push(format!("sim:   {}", outcome.sim_path));
-    if !outcome.files_changed.is_empty() {
-        lines.push(format!("changed: {}", outcome.files_changed.join(", ")));
+    if failed.len() > SUMMARY_LIST {
+        out.newline().push(
+            Tone::Dim,
+            format!("  +{} more failed", failed.len() - SUMMARY_LIST),
+        );
     }
-    if let Some(snapshot) = &outcome.snapshot {
-        lines.push(format!("undo: /undo (snapshot {snapshot})"));
+    let (harness_files, other_files): (Vec<&String>, Vec<&String>) = outcome
+        .files_changed
+        .iter()
+        .partition(|file| file.starts_with("harness/"));
+    if !other_files.is_empty() {
+        out.newline().push(Tone::Label, "changed ");
+        short_list(&mut out, &other_files, Tone::Code);
+        out.sep().push(Tone::Accent, "/undo");
     }
-    lines
+    out.newline();
+    sim_line(&mut out, outcome, ledger);
+    if !harness_files.is_empty() {
+        out.newline().push(Tone::Warn, "harness edited this turn: ");
+        short_list(&mut out, &harness_files, Tone::Code);
+        out.push(Tone::Dim, " · the next round runs on it · ")
+            .push(Tone::Accent, "/undo");
+    }
+    out
+}
+
+/// This turn's session SIM attempt and the harness it ran on, against the
+/// previous round's harness digest.
+fn sim_line(out: &mut Rich, outcome: &ChatOutcome, ledger: Option<&SimRecord>) {
+    out.push(Tone::Label, "SIM ");
+    let found = ledger.and_then(|record| {
+        record.problems.iter().find_map(|problem| {
+            let index = problem
+                .attempts
+                .iter()
+                .position(|attempt| attempt.provenance.run_id == outcome.run_id)?;
+            Some((problem, index))
+        })
+    });
+    let Some((problem, index)) = found else {
+        out.push(Tone::Code, &outcome.sim_path)
+            .push(Tone::Dim, " (no attempt recorded for this turn)");
+        return;
+    };
+    let attempt = &problem.attempts[index];
+    let digest = attempt.provenance.harness_digest.as_str();
+    out.push(Tone::Id, attempt.attempt_id.as_str())
+        .push(Tone::Dim, format!(" round {}", attempt.round))
+        .sep()
+        .push(
+            ratio_tone(attempt.passed, attempt.total),
+            format!("{}/{}", attempt.passed, attempt.total),
+        )
+        .push(Tone::Dim, " tool steps ok")
+        .sep();
+    match index
+        .checked_sub(1)
+        .map(|previous| &problem.attempts[previous])
+    {
+        None => {
+            out.push(Tone::Dim, "harness ")
+                .push(Tone::Id, short_digest(digest))
+                .push(Tone::Dim, " is this session's baseline");
+        }
+        Some(previous) if previous.provenance.harness_digest.as_str() == digest => {
+            out.push(
+                Tone::Dim,
+                format!("harness unchanged since round {} ", previous.round),
+            )
+            .push(Tone::Id, short_digest(digest));
+        }
+        Some(previous) => {
+            out.push(
+                Tone::Warn,
+                format!("harness changed since round {}: ", previous.round),
+            )
+            .push(
+                Tone::Id,
+                short_digest(previous.provenance.harness_digest.as_str()),
+            )
+            .push(Tone::Dim, " → ")
+            .push(Tone::Id, short_digest(digest));
+        }
+    }
 }
 
 fn line_repl(root: &Path, harness: Option<&str>, session: Option<String>) -> ExitCode {
     let mut state = ChatState::new(root, session);
+    let palette = Palette::stdout();
     match harness_provider::resolve() {
         Some(resolved) => println!(
             "sim_harn chat · {:?} · {} · /help for commands",
@@ -627,7 +836,7 @@ fn line_repl(root: &Path, harness: Option<&str>, session: Option<String>) -> Exi
                 continue;
             }
             Command::Output(text) => {
-                println!("{text}");
+                println!("{}", text.ansi(&palette));
                 continue;
             }
             Command::Prompt => {}
@@ -637,7 +846,7 @@ fn line_repl(root: &Path, harness: Option<&str>, session: Option<String>) -> Exi
             Ok(outcome) => {
                 record_turn(&mut state, &outcome);
                 println!("\n{}\n", outcome.text.as_deref().unwrap_or(&outcome.reason));
-                for line in turn_summary(&outcome) {
+                for line in turn_summary(&outcome).ansi(&palette).lines() {
                     println!("  {line}");
                 }
                 println!();
@@ -685,7 +894,7 @@ mod tests {
 
     fn output(command: Command) -> String {
         match command {
-            Command::Output(text) => text,
+            Command::Output(text) => text.text(),
             _ => panic!("expected output"),
         }
     }
@@ -917,7 +1126,7 @@ mod tests {
         assert_eq!(lines.len(), 20);
         assert_eq!(lines[0], "   6  p6");
         assert_eq!(lines[19], "  25  p25");
-        assert!(help_text().contains(
+        assert!(help_text().text().contains(
             "`!!` repeats the last input and `!N` repeats history entry N.\nanything else"
         ));
     }
@@ -927,7 +1136,7 @@ mod tests {
         let mut record = record();
         record.problems[0].attempts[0].what =
             "## Fix\n\n```rust\nfn a() {}\n```\n| a | b |\n|---|---|\n\tdone  ".into();
-        let text = sim_attempts("s1", &record);
+        let text = sim_attempts("s1", &record).text();
         assert!(
             text.contains("    what: ## Fix ```rust fn a() {} ``` | a | b | |---|---| done\n"),
             "{text}"
@@ -942,5 +1151,73 @@ mod tests {
         assert!(cut.ends_with("é…"));
         // Exactly at the limit stays uncut.
         assert_eq!(one_line(&"x".repeat(160), 160), "x".repeat(160));
+    }
+
+    fn outcome(run: &str, files: &[&str]) -> ChatOutcome {
+        ChatOutcome {
+            session_id: "s1".into(),
+            run_id: RunId::parse(run).expect("id"),
+            status: "completed".into(),
+            text: None,
+            reason: String::new(),
+            steps: Vec::new(),
+            turns: 1,
+            tool_calls: 4,
+            duration_ms: 1500,
+            context_tokens: 0,
+            context_window: 0,
+            blocked: 0,
+            approvals_required: 0,
+            trace_path: String::new(),
+            sim_path: "missing.json".into(),
+            snapshot: None,
+            files_changed: files.iter().map(|file| file.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn turn_summary_compares_the_harness_with_the_previous_round() {
+        let mut record = record();
+        let first = "run-0000000000001-abcdef";
+        let text = summarize_turn(&outcome(first, &[]), Some(&record)).text();
+        assert!(text.contains("SIM P1:a1 round 1"), "{text}");
+        assert!(
+            text.contains("harness 0000000 is this session's baseline"),
+            "{text}"
+        );
+
+        let second = "run-0000000000002-abcdef";
+        let mut attempt = record.problems[0].attempts[0].clone();
+        attempt.attempt_id = AttemptId::parse("P1:a2").expect("id");
+        attempt.round = 2;
+        attempt.provenance.run_id = RunId::parse(second).expect("id");
+        record.problems[0].attempts.push(attempt.clone());
+        let text = summarize_turn(&outcome(second, &["src/a.rs"]), Some(&record)).text();
+        assert!(
+            text.contains("harness unchanged since round 1 0000000"),
+            "{text}"
+        );
+        assert!(text.contains("changed src/a.rs · /undo"), "{text}");
+
+        attempt.provenance.harness_digest =
+            HarnessDigest::parse(&format!("sha256:abcdef1{}", "0".repeat(57))).expect("digest");
+        *record.problems[0].attempts.last_mut().expect("attempt") = attempt;
+        let edited = "harness/coding-default/prompts/system.md";
+        let text = summarize_turn(&outcome(second, &[edited]), Some(&record)).text();
+        assert!(
+            text.contains("harness changed since round 1: 0000000 → abcdef1"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("harness edited this turn: {edited}")),
+            "{text}"
+        );
+        assert!(!text.contains("changed harness/"), "{text}");
+
+        let text = summarize_turn(&outcome(second, &[]), None).text();
+        assert!(
+            text.ends_with("SIM missing.json (no attempt recorded for this turn)"),
+            "{text}"
+        );
     }
 }

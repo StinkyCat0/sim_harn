@@ -18,6 +18,8 @@ use harness_schema::{
 };
 use harness_sim::{Evaluator, RoundConfig, RoundError, RoundEval, RoundSummary};
 
+use crate::progress::{Progress, ProgressProposer};
+
 // A closed pipe (`sim_harn inspect <run> | head`) is not a harness failure.
 macro_rules! println {
     ($($arg:tt)*) => {{
@@ -35,6 +37,8 @@ macro_rules! print {
 mod chat;
 mod chat_tui;
 mod markdown;
+mod progress;
+mod rich;
 mod term;
 
 const HELP: &str = "\
@@ -45,7 +49,7 @@ USAGE
   sim_harn chat [--harness <name>] [--session <id>]
   sim_harn run --task <text> --harness <path> [--policy scripted|model]
                [--split none|evolve|heldOut] [--workspace <dir>]
-  sim_harn eval --split evolve|heldOut
+  sim_harn eval --split evolve|heldOut [--policy scripted|model] [--harness <path>] [--repeat <n>]
   sim_harn improve --harness <path> [--rounds <n>] [--k <n>]
                    [--split evolve|heldOut] [--selector model|rule]
                    [--run <runId>] [--sim <path>]
@@ -396,27 +400,143 @@ fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(USING_USAGE);
         }
     };
+    let policy_kind = flag(args, "--policy").unwrap_or("scripted");
+    if !matches!(policy_kind, "scripted" | "model") {
+        eprintln!("sim_harn eval: --policy must be scripted or model");
+        return ExitCode::from(USING_USAGE);
+    }
+    let repeat: u32 = match flag(args, "--repeat").unwrap_or("1").parse() {
+        Ok(repeat) if repeat >= 1 => repeat,
+        _ => {
+            eprintln!("sim_harn eval: --repeat must be a positive integer");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
     let root = match cwd() {
         Ok(root) => root,
         Err(code) => return code,
     };
-    match harness_eval::run_split(&root, split, &harness_eval::ScriptedCases) {
-        Ok(report) => {
-            println!(
-                "{}/{}  score {:.2}",
-                report.passed, report.total, report.score
-            );
-            if report.passed == report.total {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(RUN_FAILED)
-            }
-        }
-        Err(error) => {
+    let harness = flag(args, "--harness").map(PathBuf::from);
+    if let Some(harness) = &harness {
+        if let Err(error) = harness_artifact::load_profile(harness) {
             eprintln!("sim_harn eval: {error}");
-            ExitCode::from(RUN_FAILED)
+            return ExitCode::from(RUN_FAILED);
         }
     }
+    let policy: Box<dyn harness_eval::CasePolicy> = if policy_kind == "model" {
+        let Some(resolved) = harness_provider::resolve() else {
+            eprintln!(
+                "sim_harn eval: no model configured (provider.json or OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY)"
+            );
+            return ExitCode::from(RUN_FAILED);
+        };
+        Box::new(ModelCases {
+            config: resolved.config,
+        })
+    } else {
+        Box::new(harness_eval::ScriptedCases)
+    };
+
+    let legacy = repeat == 1 && policy_kind == "scripted" && harness.is_none();
+    let progress = Progress::stdout();
+    let mut reports = Vec::with_capacity(repeat as usize);
+    for run in 1..=repeat {
+        let result = if legacy {
+            harness_eval::run_split_with_harness(&root, split, harness.as_deref(), &*policy)
+        } else {
+            if repeat > 1 {
+                progress.line(&heading(format!("run {run}/{repeat}")));
+            }
+            harness_eval::run_split_observed(
+                &root,
+                split,
+                harness.as_deref(),
+                &*policy,
+                &mut |event| progress.case(event),
+            )
+        };
+        match result {
+            Ok(report) => reports.push(report),
+            Err(error) => {
+                eprintln!("sim_harn eval: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        }
+    }
+    let all_passed = reports.iter().all(|report| report.passed == report.total);
+
+    if legacy {
+        let report = &reports[0];
+        println!(
+            "{}/{}  score {:.2}",
+            report.passed, report.total, report.score
+        );
+    } else {
+        println!(
+            "{}",
+            eval_summary(&root, &reports).ansi(&rich::Palette::stdout())
+        );
+    }
+    if all_passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(RUN_FAILED)
+    }
+}
+
+/// Repeated eval runs: per-case pass counts with the distinct failing check
+/// ids, the totals and mean score, then each run's report path.
+fn eval_summary(root: &Path, reports: &[EvalReport]) -> rich::Rich {
+    use rich::{ratio_tone, Rich, Tone};
+    let mut out = Rich::default();
+    let runs = reports.len() as u32;
+    let cases = reports
+        .first()
+        .map(|report| report.cases.as_slice())
+        .unwrap_or_default();
+    for (index, first) in cases.iter().enumerate() {
+        let mut passes = 0;
+        let mut failed_checks: Vec<&str> = Vec::new();
+        for case in reports.iter().filter_map(|report| report.cases.get(index)) {
+            if case.passed {
+                passes += 1;
+                continue;
+            }
+            for check in case.checks.iter().filter(|check| !check.passed) {
+                if !failed_checks.contains(&check.id.as_str()) {
+                    failed_checks.push(check.id.as_str());
+                }
+            }
+        }
+        out.push(Tone::Id, first.id.as_str())
+            .push(Tone::Plain, "  ")
+            .push(ratio_tone(passes, runs), format!("{passes}/{runs}"));
+        if passes < runs {
+            out.sep()
+                .push(Tone::Bad, format!("failed: {}", failed_checks.join(", ")));
+        }
+        out.newline();
+    }
+    let passed: u32 = reports.iter().map(|report| report.passed).sum();
+    let total: u32 = reports.iter().map(|report| report.total).sum();
+    let mean = reports.iter().map(|report| report.score).sum::<f64>() / f64::from(runs);
+    out.push(Tone::Label, "total ")
+        .push(ratio_tone(passed, total), format!("{passed}/{total}"))
+        .push(Tone::Dim, " runs · mean score ")
+        .push(Tone::Plain, format!("{mean:.2}"));
+    for report in reports {
+        out.newline()
+            .push(Tone::Dim, report_path(root, report).display().to_string());
+    }
+    out
+}
+
+/// Where `run_split_with_harness` persists a report.
+fn report_path(root: &Path, report: &EvalReport) -> PathBuf {
+    root.join(".sim_harn")
+        .join("evals")
+        .join("reports")
+        .join(format!("{}.json", report.run_id))
 }
 
 /// The real model case policy: every eval case runs through the provider with
@@ -432,23 +552,51 @@ impl harness_eval::CasePolicy for ModelCases {
 }
 
 /// Evaluate a candidate harness with model-driven cases and report it in the
-/// shape the SIM round machinery expects.
-struct HarnessEvaluator {
+/// shape the SIM round machinery expects, printing each case as it finishes.
+struct HarnessEvaluator<'a> {
     config: ProviderConfig,
     split: SplitName,
+    progress: &'a Progress,
 }
 
-impl Evaluator for HarnessEvaluator {
+impl Evaluator for HarnessEvaluator<'_> {
     fn evaluate(&self, harness: &Path, config: &RoundConfig) -> Result<RoundEval, RoundError> {
-        let report = harness_eval::run_split_with_harness(
+        use rich::{ratio_tone, Rich, Tone};
+        // Candidates live at `rounds/<n>/candidates/<i>/harness`.
+        let candidate = harness
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut title = Rich::default();
+        title.push(Tone::Accent, format!("  candidate #{candidate}"));
+        self.progress.line(&title);
+        let report = harness_eval::run_split_observed(
             &config.project_root,
             self.split,
             Some(harness),
             &ModelCases {
                 config: self.config.clone(),
             },
+            &mut |event| self.progress.case(event),
         )
         .map_err(|error| RoundError::Io(error.to_string()))?;
+        let delta = report.score - config.baseline_score;
+        let mut result = Rich::default();
+        result
+            .push(Tone::Dim, format!("  candidate #{candidate} → "))
+            .push(
+                ratio_tone(report.passed, report.total),
+                format!("{}/{}", report.passed, report.total),
+            )
+            .push(
+                Tone::Dim,
+                format!(
+                    " · score {:.2} ({delta:+.2} vs {:.2})",
+                    report.score, config.baseline_score
+                ),
+            );
+        self.progress.line(&result);
         let mut passed_cases = Vec::new();
         let mut failed_cases = Vec::new();
         for case in &report.cases {
@@ -458,12 +606,7 @@ impl Evaluator for HarnessEvaluator {
                 failed_cases.push(case.id.clone());
             }
         }
-        let report_path = config
-            .project_root
-            .join(".sim_harn")
-            .join("evals")
-            .join("reports")
-            .join(format!("{}.json", report.run_id));
+        let report_path = report_path(&config.project_root, &report);
         Ok(RoundEval {
             score: report.score,
             passed: report.passed,
@@ -476,21 +619,44 @@ impl Evaluator for HarnessEvaluator {
     }
 }
 
-fn feedback_from_report(report: &EvalReport, notes: String) -> harness_sim::Feedback {
+/// Proposer feedback from an eval report: failing and passed ids, plus each
+/// failing case's task, status, and failed checks. A case file that no longer
+/// loads yields an empty task rather than aborting the loop.
+fn feedback_from_report(root: &Path, report: &EvalReport, notes: String) -> harness_sim::Feedback {
     let mut failing = Vec::new();
     let mut passed = Vec::new();
+    let mut failures = Vec::new();
     for case in &report.cases {
         if case.passed {
             passed.push(case.id.clone());
-        } else {
-            failing.push(case.id.clone());
+            continue;
         }
+        failing.push(case.id.clone());
+        let task =
+            harness_eval::load_case(&harness_eval::eval_case::case_path(root, case.id.as_str()))
+                .map(|loaded| loaded.task)
+                .unwrap_or_default();
+        failures.push(harness_sim::CaseFailure {
+            id: case.id.clone(),
+            status: case.status.clone(),
+            task,
+            failed_checks: case
+                .checks
+                .iter()
+                .filter(|check| !check.passed)
+                .map(|check| harness_sim::FailedCheck {
+                    id: check.id.clone(),
+                    detail: check.detail.clone(),
+                })
+                .collect(),
+        });
     }
     harness_sim::Feedback {
         failing,
         passed,
         score: report.score,
         notes,
+        failures,
     }
 }
 
@@ -579,26 +745,36 @@ fn improve(args: &[String]) -> ExitCode {
             return ExitCode::from(RUN_FAILED);
         }
     };
-    println!("model eval: {case_count} cases per candidate; this uses the provider");
+    println!(
+        "model eval: {case_count} cases per candidate, about {} agent sessions in all; this uses the provider",
+        case_count * (1 + rounds as usize * k)
+    );
 
+    let progress = Progress::stdout();
+    progress.line(&heading("baseline"));
     let cases = ModelCases {
         config: provider_config.clone(),
     };
-    let baseline = match harness_eval::run_split_with_harness(&root, split, Some(&harness), &cases)
-    {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("sim_harn improve: baseline eval: {error}");
-            return ExitCode::from(RUN_FAILED);
-        }
-    };
+    let baseline =
+        match harness_eval::run_split_observed(&root, split, Some(&harness), &cases, &mut |event| {
+            progress.case(event)
+        }) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("sim_harn improve: baseline eval: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        };
     let baseline_score = baseline.score;
     println!(
         "baseline {}/{}  score {:.2}",
         baseline.passed, baseline.total, baseline.score
     );
-    let mut feedback =
-        feedback_from_report(&baseline, format!("baseline score {:.2}", baseline.score));
+    let mut feedback = feedback_from_report(
+        &root,
+        &baseline,
+        format!("baseline score {:.2}", baseline.score),
+    );
     let mut current_score = baseline_score;
 
     let run_id = match flag(args, "--run") {
@@ -651,14 +827,19 @@ fn improve(args: &[String]) -> ExitCode {
     let evaluator = HarnessEvaluator {
         config: provider_config.clone(),
         split,
+        progress: &progress,
     };
-    let proposer = harness_sim::ModelProposer {
-        config: provider_config.clone(),
+    let proposer = ProgressProposer {
+        inner: harness_sim::ModelProposer {
+            config: provider_config.clone(),
+        },
+        progress: &progress,
     };
 
     let mut base_harness = harness;
     let mut history: Vec<RoundSummary> = Vec::new();
     for round in 1..=rounds {
+        progress.line(&heading(format!("round {round}/{rounds}")));
         let round_config = RoundConfig {
             project_root: root.clone(),
             run_id: run_id.clone(),
@@ -681,16 +862,7 @@ fn improve(args: &[String]) -> ExitCode {
                     return ExitCode::from(RUN_FAILED);
                 }
             };
-        for candidate in &outcome.candidates {
-            println!(
-                "  candidate {} {}/{}  score {:.2}  files {}",
-                candidate.index,
-                candidate.passed,
-                candidate.total,
-                candidate.score,
-                candidate.files_changed
-            );
-        }
+        let previous_score = current_score;
         match outcome.selected {
             Some(index) => {
                 let report_path = match outcome.eval_reports.get(index as usize) {
@@ -723,6 +895,7 @@ fn improve(args: &[String]) -> ExitCode {
                     }
                 };
                 feedback = feedback_from_report(
+                    &root,
                     &report,
                     format!("round {round} selected candidate {index}"),
                 );
@@ -741,10 +914,10 @@ fn improve(args: &[String]) -> ExitCode {
                     accepted: true,
                     problem,
                 });
-                println!(
-                    "round {round}: selected candidate {index} {}/{} score {:.2}",
-                    report.passed, report.total, report.score
-                );
+                let record = harness_sim::load_record(&sim_path).ok();
+                let summary =
+                    round_summary(&outcome, Some((&report, previous_score)), record.as_ref());
+                progress.line(&summary);
             }
             None => {
                 history.push(RoundSummary {
@@ -753,7 +926,7 @@ fn improve(args: &[String]) -> ExitCode {
                     accepted: false,
                     problem: None,
                 });
-                println!("round {round}: no candidate selected");
+                progress.line(&round_summary(&outcome, None, None));
             }
         }
     }
@@ -763,6 +936,106 @@ fn improve(args: &[String]) -> ExitCode {
         sim_path.display()
     );
     ExitCode::SUCCESS
+}
+
+/// A section title in progress output.
+fn heading(text: impl AsRef<str>) -> rich::Rich {
+    let mut out = rich::Rich::default();
+    out.push(rich::Tone::Heading, text);
+    out
+}
+
+/// One improve round in two or three lines. A kept candidate shows the SIM
+/// problem it targets, the rationale, the harness files it edited, and which
+/// predicted fixes held; otherwise the harness is unchanged.
+fn round_summary(
+    outcome: &harness_sim::RoundOutcome,
+    kept: Option<(&EvalReport, f64)>,
+    record: Option<&SimRecord>,
+) -> rich::Rich {
+    use rich::{ratio_tone, Rich, Tone};
+    let mut out = Rich::default();
+    out.push(Tone::Heading, format!("round {} ", outcome.round));
+    let (Some(index), Some((report, previous))) = (outcome.selected, kept) else {
+        let best = outcome
+            .candidates
+            .iter()
+            .map(|candidate| candidate.score)
+            .fold(f64::NAN, f64::max);
+        out.push(Tone::Warn, "■ no candidate kept").push(
+            Tone::Dim,
+            format!(
+                " · best of {} scored {best:.2} · harness unchanged",
+                outcome.candidates.len()
+            ),
+        );
+        return out;
+    };
+    let delta = report.score - previous;
+    let delta_tone = if delta > 0.0 {
+        Tone::Good
+    } else if delta < 0.0 {
+        Tone::Bad
+    } else {
+        Tone::Dim
+    };
+    out.push(Tone::Good, format!("✓ kept candidate {index}"))
+        .push(Tone::Dim, format!(" of {}", outcome.candidates.len()))
+        .sep()
+        .push(
+            ratio_tone(report.passed, report.total),
+            format!("{}/{}", report.passed, report.total),
+        )
+        .push(Tone::Dim, " · score ")
+        .push(Tone::Plain, format!("{:.2} ", report.score))
+        .push(delta_tone, format!("({delta:+.2})"));
+
+    let found = outcome.attempt.as_ref().and_then(|attempt_id| {
+        record?.problems.iter().find_map(|problem| {
+            let attempt = problem
+                .attempts
+                .iter()
+                .find(|attempt| &attempt.attempt_id == attempt_id)?;
+            Some((problem, attempt))
+        })
+    });
+    let Some((problem, attempt)) = found else {
+        return out;
+    };
+    out.newline()
+        .push(Tone::Plain, "  ")
+        .push(Tone::Id, problem.id.as_str())
+        .push(Tone::Plain, format!(" {}", problem.name));
+    let what = chat::one_line(&attempt.what, 120);
+    if !what.is_empty() {
+        out.push(Tone::Dim, " — ").push(Tone::Plain, what);
+    }
+    out.newline().push(Tone::Label, "  edited ");
+    if attempt.files.is_empty() {
+        out.push(Tone::Dim, "no files");
+    } else {
+        out.push(Tone::Code, attempt.files.join(", "));
+    }
+    let ids = |ids: &[harness_schema::ids::CaseId]| {
+        ids.iter()
+            .map(harness_schema::ids::CaseId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if attempt.predicted.is_empty() {
+        out.sep().push(Tone::Dim, "no predicted fixes");
+    }
+    if !attempt.fixed.is_empty() {
+        out.sep()
+            .push(Tone::Label, "fixed ")
+            .push(Tone::Good, ids(&attempt.fixed));
+    }
+    if !attempt.missed.is_empty() {
+        out.sep()
+            .push(Tone::Label, "missed ")
+            .push(Tone::Bad, ids(&attempt.missed));
+    }
+    out
 }
 
 fn inspect(args: &[String]) -> ExitCode {
