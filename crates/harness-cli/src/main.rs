@@ -281,6 +281,8 @@ fn run(args: &[String]) -> ExitCode {
     }
     ctx.guard.soft_guard = profile.soft_guard;
     ctx.redact_patterns = profile.redaction_patterns.clone();
+    ctx.trace
+        .set_redaction_patterns(profile.redaction_patterns.clone());
     ctx.domain = bundle.domain.clone();
     ctx.benchmark = "local_coding_v1".into();
 
@@ -373,6 +375,32 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), String> 
     std::fs::write(run_dir.join("manifest.json"), bytes).map_err(|error| error.to_string())
 }
 
+fn load_chat_history(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_chat_history(path: &Path, history: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = history.join("\n");
+    text.push('\n');
+    if std::fs::write(path, text).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
 /// Interactive coding session. One process, one conversation; `/new` starts a
 /// fresh transcript, `--session` resumes a stored one.
 fn chat(args: &[String]) -> ExitCode {
@@ -383,6 +411,8 @@ fn chat(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(code) => return code,
     };
+    let history_path = root.join(".sim_harn").join("chat_history");
+    let mut history = load_chat_history(&history_path);
     match harness_provider::resolve() {
         Some(resolved) => println!(
             "sim_harn chat · {:?} · {} · /help for commands",
@@ -409,15 +439,52 @@ fn chat(args: &[String]) -> ExitCode {
                 return ExitCode::from(RUN_FAILED);
             }
         }
-        let prompt = line.trim();
-        if prompt.is_empty() {
+        let raw = line.trim();
+        if raw.is_empty() {
             continue;
         }
-        match prompt {
+        let prompt = if raw == "!!" {
+            match history.last() {
+                Some(last) => last.clone(),
+                None => {
+                    println!("no previous input");
+                    continue;
+                }
+            }
+        } else if let Some(index) = raw
+            .strip_prefix('!')
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            match index.checked_sub(1).and_then(|index| history.get(index)) {
+                Some(entry) => entry.clone(),
+                None => {
+                    println!("history entry {index} does not exist");
+                    continue;
+                }
+            }
+        } else {
+            raw.to_string()
+        };
+        if raw != "!!" && !raw.starts_with('!') {
+            history.push(prompt.clone());
+            if history.len() > 500 {
+                history.drain(..history.len() - 500);
+            }
+            save_chat_history(&history_path, &history);
+        }
+        match prompt.as_str() {
             "/exit" | "/quit" => break,
+            "/history" => {
+                let start = history.len().saturating_sub(20);
+                for (index, entry) in history.iter().enumerate().skip(start) {
+                    println!("{:>4}  {entry}", index + 1);
+                }
+                continue;
+            }
             "/help" => {
                 println!(
-                    "commands: /help, /new, /session, /model, /sim, /approve <prefix>, /undo, /files, /exit\n\
+                    "commands: /help, /new, /session, /model, /sim, /history, /approve <prefix>, /undo, /files, /exit\n\
+                     `!!` repeats the last input and `!N` repeats history entry N.\n\
                      anything else is sent to the agent with tools enabled."
                 );
                 continue;
@@ -502,7 +569,7 @@ fn chat(args: &[String]) -> ExitCode {
             _ => {}
         }
 
-        match harness_daemon::chat_once(&root, prompt, session.as_deref(), harness, true) {
+        match harness_daemon::chat_once(&root, &prompt, session.as_deref(), harness, true) {
             Ok(outcome) => {
                 session = Some(outcome.session_id.clone());
                 match &outcome.text {
