@@ -165,7 +165,7 @@ async fn provider_set(
         config.api_key = existing.api_key;
     }
     if let Some(max) = input.max_tokens {
-        config.max_tokens = max.clamp(64, 32_000);
+        config.max_tokens = max.max(64).min(config.context_window);
     }
     config
         .validate()

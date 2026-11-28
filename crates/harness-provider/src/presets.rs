@@ -18,6 +18,10 @@ pub struct Preset {
     pub needs_key: bool,
     /// `Subscription` presets authenticate with `sim_harn login`, not a key.
     pub auth: AuthMode,
+    /// The model's full context window (prompt plus reply), in tokens.
+    pub context_window: u32,
+    /// The largest reply the model may produce; the default `maxTokens`.
+    pub max_output_tokens: u32,
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -29,6 +33,8 @@ pub const PRESETS: &[Preset] = &[
         model: "gpt-4o-mini",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 128_000,
+        max_output_tokens: 16_384,
     },
     Preset {
         id: "chatgpt-subscription",
@@ -38,6 +44,8 @@ pub const PRESETS: &[Preset] = &[
         model: "gpt-5.2-codex",
         needs_key: false,
         auth: AuthMode::Subscription,
+        context_window: 400_000,
+        max_output_tokens: 128_000,
     },
     Preset {
         id: "anthropic",
@@ -47,6 +55,8 @@ pub const PRESETS: &[Preset] = &[
         model: "claude-sonnet-4-5",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 200_000,
+        max_output_tokens: 64_000,
     },
     Preset {
         id: "claude-subscription",
@@ -56,6 +66,8 @@ pub const PRESETS: &[Preset] = &[
         model: "claude-sonnet-4-6",
         needs_key: false,
         auth: AuthMode::Subscription,
+        context_window: 200_000,
+        max_output_tokens: 64_000,
     },
     Preset {
         id: "gemini",
@@ -65,6 +77,8 @@ pub const PRESETS: &[Preset] = &[
         model: "gemini-2.0-flash",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 1_048_576,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "openrouter",
@@ -74,6 +88,8 @@ pub const PRESETS: &[Preset] = &[
         model: "deepseek/deepseek-chat",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 128_000,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "groq",
@@ -83,6 +99,8 @@ pub const PRESETS: &[Preset] = &[
         model: "llama-3.3-70b-versatile",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 131_072,
+        max_output_tokens: 32_768,
     },
     Preset {
         id: "deepseek",
@@ -92,6 +110,8 @@ pub const PRESETS: &[Preset] = &[
         model: "deepseek-chat",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 128_000,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "mistral",
@@ -101,6 +121,8 @@ pub const PRESETS: &[Preset] = &[
         model: "mistral-large-latest",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 131_072,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "xai",
@@ -110,6 +132,8 @@ pub const PRESETS: &[Preset] = &[
         model: "grok-2-latest",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 131_072,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "together",
@@ -119,6 +143,8 @@ pub const PRESETS: &[Preset] = &[
         model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
         needs_key: true,
         auth: AuthMode::ApiKey,
+        context_window: 131_072,
+        max_output_tokens: 8_192,
     },
     Preset {
         id: "ollama",
@@ -128,6 +154,9 @@ pub const PRESETS: &[Preset] = &[
         model: "llama3.2",
         needs_key: false,
         auth: AuthMode::ApiKey,
+        // Ollama truncates prompts to its `num_ctx`, 4096 by default.
+        context_window: 4_096,
+        max_output_tokens: 1_024,
     },
 ];
 

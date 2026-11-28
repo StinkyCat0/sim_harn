@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(body["model"], "deepseek-chat");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hello");
-        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["max_tokens"], 8192);
         let function = &body["tools"][0]["function"];
         assert_eq!(function["name"], "read_file");
         assert_eq!(function["parameters"]["required"][0], "path");

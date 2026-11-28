@@ -40,6 +40,9 @@ fn default_max_tokens() -> u32 {
     2048
 }
 
+/// Window assumed for a config that names no preset and no window.
+pub const FALLBACK_CONTEXT_WINDOW: u32 = 32_768;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
@@ -54,6 +57,9 @@ pub struct ProviderConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub auth: AuthMode,
+    /// The model's context window. `0` in an older file means "the preset's".
+    #[serde(default)]
+    pub context_window: u32,
 }
 
 /// Redacted so a stray `{config:?}` can never publish a key.
@@ -74,6 +80,7 @@ impl fmt::Debug for ProviderConfig {
             )
             .field("max_tokens", &self.max_tokens)
             .field("auth", &self.auth)
+            .field("context_window", &self.context_window)
             .finish()
     }
 }
@@ -94,6 +101,7 @@ impl ProviderConfig {
             api_key: String::new(),
             max_tokens: default_max_tokens(),
             auth: AuthMode::ApiKey,
+            context_window: FALLBACK_CONTEXT_WINDOW,
         })
     }
 
@@ -105,9 +113,25 @@ impl ProviderConfig {
             base_url: preset.base_url.to_string(),
             model: preset.model.to_string(),
             api_key: String::new(),
-            max_tokens: default_max_tokens(),
+            max_tokens: preset.max_output_tokens,
             auth: preset.auth,
+            context_window: preset.context_window,
         })
+    }
+
+    /// Fill a missing window from the preset, else the fallback.
+    fn fill_context_window(&mut self) {
+        if self.context_window == 0 {
+            self.context_window = preset(&self.preset)
+                .map(|preset| preset.context_window)
+                .unwrap_or(FALLBACK_CONTEXT_WINDOW);
+        }
+    }
+
+    /// Tokens kept free for the reply: `maxTokens`, capped at half the window
+    /// so a prompt always has room. Prompt budget = window - reserve.
+    pub fn reply_reserve(&self) -> u32 {
+        self.max_tokens.min(self.context_window / 2)
     }
 
     /// The serializable/UI-visible projection. Deliberately has no key field.
@@ -120,6 +144,7 @@ impl ProviderConfig {
             max_tokens: self.max_tokens,
             has_key: !self.api_key.trim().is_empty(),
             auth: self.auth,
+            context_window: self.context_window,
         }
     }
 
@@ -129,6 +154,9 @@ impl ProviderConfig {
         }
         if self.model.trim().is_empty() {
             return Err("model must not be empty".into());
+        }
+        if self.context_window == 0 || self.max_tokens == 0 {
+            return Err("context window and max tokens must be positive".into());
         }
         match self.auth {
             AuthMode::Subscription => {
@@ -164,6 +192,7 @@ pub struct ProviderView {
     pub max_tokens: u32,
     pub has_key: bool,
     pub auth: AuthMode,
+    pub context_window: u32,
 }
 
 /// `$XDG_CONFIG_HOME/sim_harn`: home of `provider.json` and `auth.json`.
@@ -181,7 +210,8 @@ pub fn config_path() -> PathBuf {
 
 pub fn load() -> Option<ProviderConfig> {
     let text = std::fs::read_to_string(config_path()).ok()?;
-    let config: ProviderConfig = serde_json::from_str(&text).ok()?;
+    let mut config: ProviderConfig = serde_json::from_str(&text).ok()?;
+    config.fill_context_window();
     config.validate().ok()?;
     Some(config)
 }
@@ -377,7 +407,28 @@ mod tests {
         assert_eq!(config.kind, ProviderKind::OpenAi);
         assert_eq!(config.base_url, "https://api.deepseek.com/v1");
         assert_eq!(config.model, "deepseek-chat");
+        assert_eq!(config.max_tokens, 8192);
+        assert_eq!(config.context_window, 128_000);
+        assert_eq!(config.reply_reserve(), 8192);
+    }
+
+    #[test]
+    fn older_files_take_the_window_from_their_preset() {
+        let mut config: ProviderConfig = serde_json::from_str(
+            r#"{"kind":"anthropic","preset":"claude-subscription","baseUrl":"https://api.anthropic.com","model":"m","maxTokens":2048,"auth":"subscription"}"#,
+        )
+        .unwrap();
+        config.fill_context_window();
+        assert_eq!(config.context_window, 200_000);
         assert_eq!(config.max_tokens, 2048);
+
+        let mut custom = config.clone();
+        custom.preset.clear();
+        custom.context_window = 0;
+        custom.fill_context_window();
+        assert_eq!(custom.context_window, FALLBACK_CONTEXT_WINDOW);
+        custom.max_tokens = 1_000_000;
+        assert_eq!(custom.reply_reserve(), FALLBACK_CONTEXT_WINDOW / 2);
     }
 
     #[test]

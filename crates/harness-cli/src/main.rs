@@ -258,22 +258,35 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(RUN_FAILED);
         }
     };
+    // A model run gets the model's whole window minus the reply reserve; the
+    // scripted policy keeps the small fixed plan its tests pin.
+    let (window, reserve) = model_config
+        .as_ref()
+        .map(|config| (config.context_window, config.reply_reserve()))
+        .unwrap_or((4096, 256));
     ctx.config = Config {
         system_prompt,
-        budget_tokens: 4096,
-        reserve_tokens: 256,
-        max_tool_tokens: 1200,
+        budget_tokens: window,
+        reserve_tokens: reserve,
+        max_tool_tokens: ((window - reserve) / 16).max(1200),
         summarize_batch: 6,
         summary_max_tokens: 220,
         keep_recent: 4,
         ..Config::default()
     };
+    let max_turns = flag(args, "--max-turns")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12);
     ctx.budget = Budget {
-        max_turns: flag(args, "--max-turns")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(12),
+        max_turns,
         ..Budget::default()
     };
+    if model_config.is_some() {
+        ctx.budget.max_context_tokens = window;
+        ctx.budget.max_total_tokens = window
+            .saturating_mul(max_turns)
+            .max(ctx.budget.max_total_tokens);
+    }
     ctx.domain = bundle.domain.clone();
     ctx.benchmark = "local_coding_v1".into();
 
@@ -787,6 +800,8 @@ fn provider(args: &[String]) -> ExitCode {
                     println!("kind: {:?}", resolved.config.kind);
                     println!("model: {}", resolved.config.model);
                     println!("baseUrl: {}", resolved.config.base_url);
+                    println!("contextWindow: {}", resolved.config.context_window);
+                    println!("maxTokens: {}", resolved.config.max_tokens);
                     match Subscription::for_config(&resolved.config) {
                         Some(subscription) => {
                             println!("auth: {} subscription", subscription.label())
@@ -857,6 +872,9 @@ fn provider_set(args: &[String]) -> ExitCode {
     }
     if let Some(max) = flag(args, "--max-tokens").and_then(|value| value.parse().ok()) {
         config.max_tokens = max;
+    }
+    if let Some(window) = flag(args, "--context-window").and_then(|value| value.parse().ok()) {
+        config.context_window = window;
     }
     if let Err(error) = config.validate() {
         eprintln!("sim_harn provider set: {error}");

@@ -76,7 +76,7 @@ mod tests {
             body["tools"][0]["functionDeclarations"][0]["name"],
             "search"
         );
-        assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 8192);
     }
 
     #[test]

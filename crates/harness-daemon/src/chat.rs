@@ -148,21 +148,29 @@ pub fn chat_once(
     )
     .map_err(|error| ChatError::Io(error.to_string()))?;
     ctx.history = history;
+    // A model session gets the model's whole window minus the reply reserve;
+    // the scripted policy keeps the small fixed plan its tests pin.
+    let (window, reserve) = provider
+        .as_ref()
+        .map(|config| (config.context_window, config.reply_reserve()))
+        .unwrap_or((4096, 256));
+    let max_turns = 8;
     ctx.config = Config {
         system_prompt,
-        budget_tokens: 4096,
-        reserve_tokens: 256,
-        max_tool_tokens: 2000,
+        budget_tokens: window,
+        reserve_tokens: reserve,
+        max_tool_tokens: ((window - reserve) / 16).max(2000),
         summarize_batch: 6,
         summary_max_tokens: 300,
         keep_recent: 6,
         ..Config::default()
     };
     ctx.budget = Budget {
-        max_turns: 8,
+        max_turns,
         max_tool_calls: 24,
-        max_context_tokens: 8192,
-        max_total_tokens: 200_000,
+        max_context_tokens: window,
+        // Every turn may fill the window; the turn limit is the real ceiling.
+        max_total_tokens: window.saturating_mul(max_turns).max(200_000),
         max_seconds: 300,
         max_depth: 2,
         stall_after: 3,
