@@ -111,6 +111,12 @@ fn command_prefix_matches(command: &str, grant: &str) -> bool {
 ///
 /// Hard denials are checked first, so a grant can never buy them out.
 pub fn check(descriptor: &ToolDescriptor, args: &Value, rules: &GuardRules) -> Verdict {
+    if descriptor.approval == harness_schema::ApprovalClass::Always
+        && !granted(rules, descriptor.name.as_str(), "")
+    {
+        return Verdict::RequireApproval;
+    }
+
     if descriptor.side_effects == SideEffect::Read {
         return Verdict::Allow;
     }

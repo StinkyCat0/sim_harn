@@ -22,7 +22,10 @@ pub fn intercept(
     let granted = matches!(
         ledger.and_then(|ledger| ledger.lookup(step_id)),
         Some(Decision::Granted)
-    );
+    ) || rules
+        .approved
+        .iter()
+        .any(|entry| entry.trim() == "*" || entry.trim() == descriptor.name);
     match check(descriptor, arguments, rules) {
         Verdict::Deny { rule } => Interception::Denied {
             detail: format!("blocked: {rule}"),

@@ -238,9 +238,22 @@ pub fn chat_once_with(
     let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
     std::fs::create_dir_all(&run_dir)?;
 
-    let dispatcher = BuiltinProvider::with_descriptors_at(root, profile.tools.clone())
+    let builtin = BuiltinProvider::with_descriptors_at(root, profile.tools.clone())
         .map_err(|error| ChatError::Io(error.to_string()))?;
-    let sandbox = dispatcher.sandbox_arc();
+    let sandbox = builtin.sandbox_arc();
+    let mcp_servers = harness_tools::mcp::load_servers(root).map_err(ChatError::BadRequest)?;
+    let mut mcp = Vec::with_capacity(mcp_servers.len());
+    for server in &mcp_servers {
+        mcp.push(
+            harness_tools::mcp::McpProvider::connect(server).map_err(|error| {
+                ChatError::BadRequest(format!("mcp `{}`: {error}", server.name))
+            })?,
+        );
+    }
+    let dispatcher = harness_tools::mcp::CompositeProvider {
+        primary: builtin,
+        mcp,
+    };
     let snapshot_before = sandbox
         .snapshot(&format!("chat-{session_id}"))
         .ok()

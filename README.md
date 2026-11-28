@@ -243,6 +243,21 @@ you> find why the schema test fails and fix it
   `interactive`). It is deliberately separate from the harness-editing SIM
   rounds in the next section.
 
+MCP servers are opt-in per project:
+
+```json
+{
+  "servers": [
+    { "name": "filesystem", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] }
+  ]
+}
+```
+
+`chat` connects to `.sim_harn/mcp.json`, advertises `tools/list`, and maps
+`tools/call` results into the normal trace/guard pipeline. MCP tools are marked
+approval-always; approve the tool name once per session. Resources, prompts,
+sampling, and OAuth are not implemented yet.
+
 The agent needs a provider; without one, chat reports that before sending.
 Shell guard rules still apply: destructive commands are denied or require
 approval; the loop records the denial as an error tool result instead of
@@ -598,8 +613,9 @@ xtask via crates/xtask   narrated stages
   built-in credential patterns and the bundle's redaction patterns before they
   are written. Raw tool output copied elsewhere by another consumer may still
   contain secrets; redaction also covers model context and arguments.
-- MCP is not implemented yet; `glob`/`grep` are the first core-tool expansion
-  beyond the original six built-ins.
+- MCP support is stdio tools only: `.sim_harn/mcp.json` is read on every chat
+  turn, MCP tools require an explicit grant, and resources/prompts/sampling are
+  not implemented yet.
 - The native desktop was visually checked on this host; Ubuntu, Fedora,
   Arch/CachyOS support is a packaging claim (GTK3 headers, XDG paths), not a
   tested distro matrix.

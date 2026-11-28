@@ -6,6 +6,7 @@ pub mod dispatch;
 pub mod edit_ops;
 pub mod fs_ops;
 pub mod glob;
+pub mod mcp;
 pub mod search;
 pub mod shell_tool;
 pub mod tool_catalog;
