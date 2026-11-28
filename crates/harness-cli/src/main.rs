@@ -402,7 +402,7 @@ fn chat(args: &[String]) -> ExitCode {
             "/exit" | "/quit" => break,
             "/help" => {
                 println!(
-                    "commands: /help, /new, /session, /model, /exit\n\
+                    "commands: /help, /new, /session, /model, /sim, /exit\n\
                      anything else is sent to the agent with tools enabled."
                 );
                 continue;
@@ -414,6 +414,21 @@ fn chat(args: &[String]) -> ExitCode {
             }
             "/session" => {
                 println!("{}", session.as_deref().unwrap_or("(not started)"));
+                continue;
+            }
+            "/sim" => {
+                let Some(id) = session.as_deref() else {
+                    println!("no session yet");
+                    continue;
+                };
+                let path = root
+                    .join(".sim_harn")
+                    .join("sim")
+                    .join(format!("{id}.json"));
+                match harness_sim::load_record(&path) {
+                    Ok(record) => print_sim(&record),
+                    Err(error) => println!("no session SIM yet: {error}"),
+                }
                 continue;
             }
             "/model" => {

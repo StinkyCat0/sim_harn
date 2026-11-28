@@ -163,7 +163,7 @@ you> find why the schema test fails and fix it
   `write_file`, `list_dir`, `search`, `shell`.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
-- Commands: `/help`, `/new`, `/session`, `/model`, `/exit`.
+- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/exit`.
 - Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
   `View SIM` in the UI opens the session ledger: one problem named from the
   first task, one attempt per turn, accepted/passed/tool counts, provenance.
