@@ -310,8 +310,13 @@ unsafe fn set_approval_visible(app: &App, visible: bool) {
     if app.approval_row.is_null() {
         return;
     }
-    gtk_widget_set_no_show_all(app.approval_row, if visible { 0 } else { 1 });
-    gtk_widget_set_visible(app.approval_row, if visible { 1 } else { 0 });
+    if visible {
+        gtk_widget_set_no_show_all(app.approval_row, 0);
+        gtk_widget_show_all(app.approval_row);
+    } else {
+        gtk_widget_set_no_show_all(app.approval_row, 1);
+        gtk_widget_set_visible(app.approval_row, 0);
+    }
 }
 
 unsafe fn set_chat_status(app: &App, text: &str) {
