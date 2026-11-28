@@ -135,6 +135,7 @@ struct App {
     chat_cancel: Arc<AtomicBool>,
     chat_log: String,
     chat_busy: bool,
+    last_prompt: Option<String>,
     session: Option<String>,
     runs_buffer: *mut c_void,
     runs_text: String,
@@ -193,6 +194,7 @@ impl App {
             chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_log,
             chat_busy: false,
+            last_prompt: None,
             session: None,
             runs_buffer: std::ptr::null_mut(),
             runs_text: String::new(),
@@ -339,6 +341,8 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.chat_busy = true;
+    app.last_prompt = Some(prompt.clone());
+    set_approval_visible(app, false);
     app.chat_cancel.store(false, Ordering::SeqCst);
     gtk_widget_set_sensitive(app.chat_send, 0);
     gtk_widget_set_sensitive(app.chat_stop, 1);
