@@ -115,9 +115,10 @@ accounting, the proposer and selector seams, round ordering
 candidate before its edit manifest exists on disk.
 
 **`harness-daemon`** owns the local HTTP API, the embedded inspector UI, chat
-jobs (start/poll/cancel), session grants and undo snapshots, and the browser
-fallback. It must never hold harness state that cannot be reconstructed from
-`.sim_harn/`; it is a view over the files the CLI writes.
+jobs (start/poll/cancel), the per-process POST token, session grants and undo
+snapshots, and the browser fallback. It must never hold harness state that
+cannot be reconstructed from `.sim_harn/`; it is a view over the files the CLI
+writes.
 
 **`harness-desktop`** owns the native GTK3 window: four tabs over the same
 crates, worker threads for blocking turns, and cancellation through

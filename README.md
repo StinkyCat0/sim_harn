@@ -63,6 +63,8 @@ The native desktop needs GTK3 development headers at build time:
 sudo apt install libgtk-3-dev bubblewrap
 # Fedora
 sudo dnf install gtk3-devel bubblewrap
+# Arch / CachyOS
+sudo pacman -S --needed gtk3 bubblewrap base-devel
 ```
 
 `./install.sh` builds both release binaries, installs `sim_harn`,
@@ -211,8 +213,10 @@ you> find why the schema test fails and fix it
   `write_file`, `list_dir`, `search`, `shell`.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
-- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/approve <prefix>`,
-  `/undo`, `/files`, `/exit`.
+- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/history`,
+  `/approve <prefix>`, `/undo`, `/files`, `/exit`; `!!` repeats the last input
+  and `!N` repeats history entry N. Input history persists in
+  `.sim_harn/chat_history` (mode 0600).
 - The CLI and web UI run chat turns as daemon jobs: the web UI shows live
   steps, offers Stop, and persists the session id so a page reload can resume it.
 - `/approve` stores an operator grant on the session; `/undo` restores the
@@ -250,6 +254,7 @@ Routes:
 | Route | Contents |
 |---|---|
 | `/api/health` | name/version |
+| `/api/token` | per-process POST token; the UI fetches it once |
 | `/api/provider` GET/POST | configured provider state; save preset/model/base/key |
 | `/api/provider/test` POST | one blocking completion |
 | `/api/tools` | built-in descriptors |
@@ -271,6 +276,17 @@ trace table), Evals (cases and checks), SIM (problem → attempts, aliases,
 `carriedFrom`), Sandbox, Provider. The Chat tab's session picker resumes any
 stored session; the selected id survives a page reload. A stored key is never
 sent back to the page.
+
+Every `POST /api/*` requires `X-Sim-Harn-Token`; the UI fetches the token from
+`GET /api/token` once. This blocks cross-site POSTs from a browser tab that
+cannot read the same-origin token. It is not user authentication: any local
+process that can reach the loopback port can fetch it.
+
+```bash
+token=$(curl -s http://127.0.0.1:7411/api/token | jq -r .token)
+curl -s -X POST http://127.0.0.1:7411/api/provider/test \
+  -H "x-sim-harn-token: $token" -H 'content-type: application/json' -d '{}'
+```
 
 `install.sh` builds `-p harness-cli -p harness-desktop`, installs both binaries
 to `$XDG_BIN_HOME` or `~/.local/bin`, the SVG icon, and a `.desktop` entry whose
@@ -547,18 +563,19 @@ xtask via crates/xtask   narrated stages
 - A real provider was exercised on this host for chat and `improve` (model
   eval and proposer); no hosted benchmark was run, so the reported scores are
   local-suite scores only.
-- The daemon binds loopback only and has no authentication. Anyone who can
-  connect to the port can read/write harness state in the project root. Do not
-  expose it on a network interface.
+- The daemon binds loopback and requires a per-process POST token, but that is
+  CSRF protection, not user authentication. Any local process that can reach the
+  port can fetch the token; do not expose it on a network interface.
 - The tool guard is a policy layer, not an OS sandbox. It runs before tools and
   again inside `tool-serve`; the shell sandbox still depends on bubblewrap
   capabilities, and `Restricted` means exactly that.
-- Run traces are not automatically scrubbed of secrets that a tool printed.
-  Chat session transcripts are scrubbed on save with the guard's built-in
-  credential patterns and the bundle's redaction patterns; traces remain raw
-  evidence. Redaction also covers model context and tool arguments.
-- The native desktop was visually checked on this host; Fedora/Ubuntu support
-  is a packaging claim (GTK3 headers, XDG paths), not a tested distro matrix.
+- Chat session JSON and trace records are scrubbed with built-in credential
+  patterns and the bundle's redaction patterns before they are written.
+  `report.json` and raw tool output that another consumer copies elsewhere may
+  still contain secrets; redaction also covers model context and arguments.
+- The native desktop was visually checked on this host; Ubuntu, Fedora,
+  Arch/CachyOS support is a packaging claim (GTK3 headers, XDG paths), not a
+  tested distro matrix.
 - `sim_harn run --split` records the intended split in the manifest; only `eval`
   and `improve` execute a split.
 - `sim continue` copies the ledger and records the target manifest; the first
