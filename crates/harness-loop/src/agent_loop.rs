@@ -40,6 +40,7 @@ pub struct RunContext {
     pub verifiers: Vec<String>,
     pub clock: Arc<dyn Clock>,
     pub trace: TraceWriter,
+    pub history: Vec<LoggedEvent>,
     pub approvals: Option<ApprovalLedger>,
     pub dispatcher: Box<dyn ToolProvider>,
     pub sandbox: Arc<Sandbox>,
@@ -72,6 +73,7 @@ impl RunContext {
             verifiers: Vec::new(),
             clock,
             trace,
+            history: Vec::new(),
             approvals: None,
             dispatcher,
             sandbox,
@@ -83,8 +85,13 @@ impl RunContext {
 #[allow(clippy::too_many_lines)]
 pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> RunReport {
     let started = Instant::now();
-    let mut events: Vec<LoggedEvent> = Vec::new();
-    let mut next_seq: Seq = 1;
+    let mut events: Vec<LoggedEvent> = std::mem::take(&mut ctx.history);
+    let mut next_seq: Seq = events
+        .iter()
+        .map(|event| event.seq)
+        .max()
+        .map(|seq| seq + 1)
+        .unwrap_or(1);
     let mut step: u32 = 0;
     let mut turn: u32 = 0;
     let mut records: Vec<StepRecord> = Vec::new();
@@ -607,6 +614,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         redactions,
         verifications,
         trace_path: ctx.trace.path().to_path_buf(),
+        transcript: events,
     }
 }
 
@@ -689,5 +697,6 @@ fn report_without_trace(
         redactions: 0,
         verifications: Vec::new(),
         trace_path: ctx.trace.path().to_path_buf(),
+        transcript: Vec::new(),
     }
 }

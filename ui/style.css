@@ -125,6 +125,47 @@ pre.box { font-family: ui-monospace, "SF Mono", "JetBrains Mono", monospace; fon
 .trace-table td.num { white-space: nowrap; }
 .trace-table code { white-space: nowrap; }
 
+.chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 300px;
+  max-height: 58vh;
+}
+.chat-log > p { margin: 0; }
+.msg {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.msg.user { align-self: flex-end; background: var(--accent-soft); max-width: 92%; }
+.msg.assistant { align-self: stretch; }
+.msg.system { border-color: var(--danger); color: var(--danger); }
+.who {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.body { white-space: pre-wrap; word-break: break-word; }
+.steps { margin-top: 8px; }
+.steps summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.chat-form { display: flex; gap: 8px; align-items: flex-end; margin-top: 10px; }
+.chat-form textarea {
+  flex: 1;
+  min-height: 64px;
+  resize: vertical;
+  font: inherit;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.chat-form textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+
 .row { display: flex; gap: 8px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; max-width: 760px; }
 label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }

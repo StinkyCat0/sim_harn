@@ -43,6 +43,139 @@ function status(ok, text) {
   return `<span class="${ok ? "ok" : "bad"}">${escapeHtml(text)}</span>`;
 }
 
+/* chat */
+const chatState = {
+  session: localStorage.getItem("simHarn.session") || null,
+};
+
+if (chatState.session) {
+  $("#chat-session").textContent = chatState.session;
+}
+
+async function loadHarnesses() {
+  const select = $("#chat-harness");
+  try {
+    const harnesses = await api("/api/harnesses");
+    if (!harnesses.length) {
+      select.innerHTML = `<option value="">no harness — run sim_harn init</option>`;
+      return;
+    }
+    const current = select.value;
+    select.innerHTML = harnesses
+      .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+      .join("");
+    if (harnesses.includes(current)) select.value = current;
+    else if (harnesses.includes("coding-default")) select.value = "coding-default";
+  } catch (error) {
+    select.innerHTML = `<option value="">${escapeHtml(error.message)}</option>`;
+  }
+}
+
+function addMessage(role, text, steps = []) {
+  const log = $("#chat-log");
+  const placeholder = log.querySelector("p.muted");
+  if (placeholder) placeholder.remove();
+  const box = document.createElement("div");
+  box.className = `msg ${role}`;
+  const who = document.createElement("div");
+  who.className = "who";
+  who.textContent = role === "user" ? "you" : role === "assistant" ? "agent" : "error";
+  const body = document.createElement("div");
+  body.className = "body";
+  body.textContent = text;
+  box.appendChild(who);
+  box.appendChild(body);
+  if (steps.length) {
+    const details = document.createElement("details");
+    details.className = "steps";
+    const summary = document.createElement("summary");
+    summary.textContent = `${steps.length} step(s)`;
+    details.appendChild(summary);
+    const table = document.createElement("table");
+    table.className = "trace-table";
+    table.innerHTML = `<thead><tr><th>ok</th><th>kind</th><th>label</th><th>detail</th></tr></thead><tbody>${steps
+      .map(
+        (step) => `<tr>
+          <td>${status(step.ok, step.ok ? "ok" : "fail")}</td>
+          <td><code>${escapeHtml(step.kind)}</code></td>
+          <td>${escapeHtml(step.label)}</td>
+          <td>${escapeHtml((step.detail || "").slice(0, 400))}</td>
+        </tr>`,
+      )
+      .join("")}</tbody>`;
+    details.appendChild(table);
+    box.appendChild(details);
+  }
+  log.appendChild(box);
+  log.scrollTop = log.scrollHeight;
+}
+
+function setChatStatus(text) {
+  $("#chat-status").textContent = text;
+}
+
+$("#chat-sim").addEventListener("click", () => {
+  if (!chatState.session) {
+    setChatStatus("no session yet");
+    return;
+  }
+  $("#sim-run").value = chatState.session;
+  document.querySelector('#tabs button[data-tab="sim"]').click();
+});
+
+$("#chat-new").addEventListener("click", () => {
+  chatState.session = null;
+  localStorage.removeItem("simHarn.session");
+  $("#chat-session").textContent = "new session";
+  $("#chat-log").innerHTML =
+    `<p class="muted">New session. The previous transcript stays on disk under .sim_harn/sessions.</p>`;
+  setChatStatus("");
+  $("#chat-prompt").focus();
+});
+
+$("#chat-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const prompt = $("#chat-prompt").value.trim();
+  if (!prompt) return;
+  const button = event.target.querySelector("button");
+  const harness = $("#chat-harness").value || undefined;
+  addMessage("user", prompt);
+  $("#chat-prompt").value = "";
+  button.disabled = true;
+  setChatStatus("running tools…");
+  try {
+    const outcome = await api("/api/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt,
+        session: chatState.session || undefined,
+        harness,
+      }),
+    });
+    chatState.session = outcome.sessionId;
+    localStorage.setItem("simHarn.session", outcome.sessionId);
+    $("#chat-session").textContent = outcome.sessionId;
+    addMessage(
+      outcome.status === "completed" ? "assistant" : "system",
+      outcome.text || outcome.reason,
+      outcome.steps,
+    );
+    setChatStatus(
+      `${outcome.status} · ${outcome.turns} turn(s) · ${outcome.toolCalls} tool(s) · ${outcome.durationMs} ms` +
+        (outcome.blocked ? ` · ${outcome.blocked} blocked` : "") +
+        (outcome.approvalsRequired ? ` · ${outcome.approvalsRequired} approval(s)` : ""),
+    );
+    loadHarnesses();
+    loadRuns();
+  } catch (error) {
+    addMessage("system", error.message);
+    setChatStatus("failed");
+  } finally {
+    button.disabled = false;
+    $("#chat-prompt").focus();
+  }
+});
+
 /* tabs */
 for (const button of document.querySelectorAll("#tabs button")) {
   button.addEventListener("click", () => {
@@ -54,6 +187,7 @@ for (const button of document.querySelectorAll("#tabs button")) {
     if (button.dataset.tab === "sandbox") loadSandbox();
     if (button.dataset.tab === "provider") loadProvider();
     if (button.dataset.tab === "sim") loadSim();
+    if (button.dataset.tab === "chat") loadHarnesses();
   });
 }
 
@@ -352,3 +486,4 @@ $("#sim-form").addEventListener("submit", (event) => {
 
 loadHealth();
 loadRuns();
+loadHarnesses();

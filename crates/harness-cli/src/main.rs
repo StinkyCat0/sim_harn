@@ -2,6 +2,7 @@
 //! Exit codes: 0 ok, 2 usage, 3 run failed, 4 guard denied, 5 approval
 //! required.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ sim_harn — a verbose coding-agent harness
 
 USAGE
   sim_harn init [--id <bundleId>] [--domain <domain>]
+  sim_harn chat [--harness <name>] [--session <id>]
   sim_harn run --task <text> --harness <path> [--policy scripted|model]
                [--split none|evolve|heldOut] [--workspace <dir>]
   sim_harn eval --split evolve|heldOut
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("init") => init(&args[1..]),
+        Some("chat") => chat(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("eval") => eval(&args[1..]),
         Some("inspect") => inspect(&args[1..]),
@@ -354,6 +357,121 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), String> 
     }
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
     std::fs::write(run_dir.join("manifest.json"), bytes).map_err(|error| error.to_string())
+}
+
+/// Interactive coding session. One process, one conversation; `/new` starts a
+/// fresh transcript, `--session` resumes a stored one.
+fn chat(args: &[String]) -> ExitCode {
+    let harness = flag(args, "--harness");
+    let mut session = flag(args, "--session").map(str::to_string);
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match harness_provider::resolve() {
+        Some(resolved) => println!(
+            "sim_harn chat · {:?} · {} · /help for commands",
+            resolved.config.kind, resolved.config.model
+        ),
+        None => println!(
+            "sim_harn chat · no provider configured · save a key in the Provider tab or export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY"
+        ),
+    }
+    if !root.join("harness").is_dir() {
+        println!("no harness yet; the first turn creates harness/coding-default");
+    }
+
+    loop {
+        print!("you> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        match read {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("\nsim_harn chat: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        }
+        let prompt = line.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        match prompt {
+            "/exit" | "/quit" => break,
+            "/help" => {
+                println!(
+                    "commands: /help, /new, /session, /model, /exit\n\
+                     anything else is sent to the agent with tools enabled."
+                );
+                continue;
+            }
+            "/new" => {
+                session = None;
+                println!("new session");
+                continue;
+            }
+            "/session" => {
+                println!("{}", session.as_deref().unwrap_or("(not started)"));
+                continue;
+            }
+            "/model" => {
+                match harness_provider::resolve() {
+                    Some(resolved) => println!(
+                        "{:?} · {} · {}",
+                        resolved.config.kind, resolved.config.model, resolved.config.base_url
+                    ),
+                    None => println!("no provider configured"),
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        match harness_daemon::chat_once(&root, prompt, session.as_deref(), harness, true) {
+            Ok(outcome) => {
+                session = Some(outcome.session_id.clone());
+                match &outcome.text {
+                    Some(text) => println!("\n{text}\n"),
+                    None => println!("\n{}\n", outcome.reason),
+                }
+                let failed_steps: Vec<_> = outcome.steps.iter().filter(|step| !step.ok).collect();
+                println!(
+                    "[{} · {} turn(s) · {} tool call(s) · {} step(s){}]",
+                    outcome.status,
+                    outcome.turns,
+                    outcome.tool_calls,
+                    outcome.steps.len(),
+                    if failed_steps.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {} failed", failed_steps.len())
+                    }
+                );
+                for step in &outcome.steps {
+                    if matches!(step.kind.as_str(), "tool" | "guard" | "verify") {
+                        println!(
+                            "  {:<6} {:<8} {}",
+                            if step.ok { "ok" } else { "FAIL" },
+                            step.kind,
+                            step.label
+                        );
+                    }
+                }
+                println!("  trace: {}\n", outcome.trace_path);
+                println!("  sim:   {}\n", outcome.sim_path);
+            }
+            Err(harness_daemon::ChatError::NoProvider) => {
+                eprintln!("sim_harn chat: no provider configured");
+                return ExitCode::from(RUN_FAILED);
+            }
+            Err(error) => {
+                eprintln!("sim_harn chat: {error}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn eval(args: &[String]) -> ExitCode {

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use harness_core::LoggedEvent;
 use harness_schema::{RunId, RunStatus};
 use serde::{Deserialize, Serialize};
 
@@ -43,4 +44,8 @@ pub struct RunReport {
     pub redactions: u32,
     pub verifications: Vec<Verification>,
     pub trace_path: PathBuf,
+    /// Full event log, including seeded session history. Not serialized; the
+    /// daemon uses it to persist a chat session.
+    #[serde(skip)]
+    pub transcript: Vec<LoggedEvent>,
 }

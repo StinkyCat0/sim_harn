@@ -198,6 +198,15 @@ where
             source: KeySource::File,
         });
     }
+    resolve_env_with(lookup)
+}
+
+/// Environment-only resolution: no provider.json consult. Useful to test and
+/// to report what the environment would select when a file already exists.
+pub fn resolve_env_with<F>(lookup: F) -> Option<ResolvedProvider>
+where
+    F: Fn(&str) -> Option<String>,
+{
     from_env_lookup(&lookup)
 }
 
@@ -324,7 +333,7 @@ mod tests {
         assert_eq!(resolved.api_key, "sk-deep");
         assert_eq!(resolved.base_url, "https://api.deepseek.com/v1");
 
-        let resolved = resolve_with(env(&[("DEEPSEEK_API_KEY", "sk-deep")])).expect("resolved");
+        let resolved = resolve_env_with(env(&[("DEEPSEEK_API_KEY", "sk-deep")])).expect("resolved");
         assert_eq!(resolved.source, KeySource::ProviderEnv);
     }
 
@@ -343,7 +352,7 @@ mod tests {
         assert_eq!(resolved.base_url, "https://example.test/v1");
         assert_eq!(resolved.api_key, "sk-deep");
         assert_eq!(
-            resolve_with(env(&[
+            resolve_env_with(env(&[
                 ("SIM_HARN_PROVIDER", "deepseek"),
                 ("DEEPSEEK_API_KEY", "sk-deep"),
             ]))

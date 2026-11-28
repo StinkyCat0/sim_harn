@@ -27,6 +27,8 @@ mean a hosted benchmark score; none are wired.
 | `cargo run -p xtask -- all` | 7/7 stages green |
 | Workspace tests | green (`cargo test --workspace`) |
 | Scripted evolve suite | `8/8  score 100.00` |
+| Chat (CLI + UI) | model-backed, tools, multi-turn sessions, traced |
+| Session SIM | one problem per chat session, one attempt per turn |
 | Release binary | `sim_harn` links and runs |
 | Model-backed path | wired and unit-tested; not called without a key |
 | Sandbox | bubblewrap when available; honest `Restricted` fallback |
@@ -40,6 +42,8 @@ cd sim_harm
 
 cargo build --release -p harness-cli     # or: cargo run -p xtask -- build
 ./target/release/sim_harn init           # harness/coding-default/
+export DEEPSEEK_API_KEY=...              # or OPENAI_API_KEY / ANTHROPIC_API_KEY
+./target/release/sim_harn chat           # interactive coding session
 ./target/release/sim_harn run \
   --task "survey the workspace" \
   --harness harness/coding-default \
@@ -93,6 +97,7 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | Command | What it does |
 |---|---|
 | `sim_harn init [--id <bundleId>] [--domain <domain>]` | writes `harness/<id>/{harness.json,prompts/system.md,prompts/task.md}` and prints the digest |
+| `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
 | `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger |
 | `sim_harn eval --split evolve\|heldOut` | runs the scripted suite and writes an eval report plus an index line |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
@@ -135,6 +140,45 @@ the resolved provider (local endpoints may omit a key) and is never part of
 Presets: openai, anthropic, gemini, openrouter, groq, deepseek, mistral, xai,
 together, ollama (local, key optional). Every preset is editable.
 
+## Chat: individual coding work
+
+`sim_harn chat` is the everyday coding surface. It is a full agent loop, not a
+completion wrapper: the model receives the assembled context, can call the
+built-in tools, and every turn is traced.
+
+```text
+$ sim_harn chat
+sim_harn chat · OpenAi · gpt-4o-mini · /help for commands
+you> find why the schema test fails and fix it
+...
+[completed · 4 turn(s) · 6 tool call(s) · 12 step(s)]
+  ok     tool     read_file
+  ok     tool     shell
+  ...
+  trace: .sim_harn/runs/run-.../trace.jsonl
+  sim:   .sim_harn/sim/s-....json
+```
+
+- Tools operate on the current repository: `read_file`, `edit_file`,
+  `write_file`, `list_dir`, `search`, `shell`.
+- The session transcript is stored in `.sim_harn/sessions/<session>.json`;
+  `--session <id>` resumes one, `/new` starts a fresh one.
+- Commands: `/help`, `/new`, `/session`, `/model`, `/exit`.
+- Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
+  `View SIM` in the UI opens the session ledger: one problem named from the
+  first task, one attempt per turn, accepted/passed/tool counts, provenance.
+- The session SIM is a work ledger in the SIM record shape (domain
+  `interactive`). It is deliberately separate from the harness-editing SIM
+  rounds in the next section.
+
+The agent needs a provider; without one, chat reports that before sending.
+Shell guard rules still apply: destructive commands are denied or require
+approval; the loop records the denial as an error tool result instead of
+running it.
+
+The same surface is in the GUI: the **Chat** tab is the first tab when you open
+`sim_harn desktop` or `sim_harn serve`.
+
 ## Inspector UI
 
 `sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. `sim_harn
@@ -151,14 +195,16 @@ Routes:
 | `/api/provider` GET/POST | configured provider state; save preset/model/base/key |
 | `/api/provider/test` POST | one blocking completion |
 | `/api/tools` | built-in descriptors |
+| `/api/harnesses` | bundle names for the chat selector |
+| `/api/chat` POST | one model-backed turn: tools, session, trace, SIM attempt |
 | `/api/runs`, `/api/runs/{id}`, `/api/runs/{id}/trace` | run list, manifest, trace text |
 | `/api/evals`, `/api/evals/{id}` | report list/detail |
 | `/api/sim/{run}` | SIM ledger |
 | `/api/sandbox`, `/api/sandbox/exec` | capabilities/usage/snapshots; run a command |
 
-UI tabs: Runs (manifest + trace table), Evals (cases and checks), SIM (problem →
-attempts, aliases, `carriedFrom`), Sandbox, Provider. A stored key is never sent
-back to the page.
+UI tabs: Chat (prompt + tool steps), Runs (manifest + trace table), Evals
+(cases and checks), SIM (problem → attempts, aliases, `carriedFrom`), Sandbox,
+Provider. A stored key is never sent back to the page.
 
 `install.sh` builds `-p harness-cli`, installs `sim_harn` to `$XDG_BIN_HOME` or
 `~/.local/bin`, the SVG icon, and a `.desktop` entry; `update-desktop-database`
@@ -263,6 +309,15 @@ digest = "sha256:" + sha256(concatenation)
 SIM groups selected harness edits by recurring problem. An attempt records its
 rationale, files, predictions, observed fixed/missed cases, pass counts, domain,
 and provenance `{runId, domain, benchmark, policy, harnessDigest, round}`.
+
+Two ledgers use this record shape:
+
+- **Harness SIM** (`rounds`, below): the paper's mechanism, one attempt per
+  harness edit. This is what `run_round` writes.
+- **Session SIM** (chat): one problem per chat session, one attempt per turn,
+  domain `interactive`, passed/total counted from tool steps. It is work
+  history, not a claim that the harness improved. `sim_harn sim show <session>`
+  and the UI's `View SIM` open it.
 
 Merge policy:
 
@@ -411,8 +466,12 @@ xtask via crates/xtask   narrated stages
 
 ## Known limits
 
+- Chat runs synchronously and does not stream tokens; a long tool-using turn
+  waits for the final report. It edits the repository you start it in.
+- The session SIM is a work ledger in the SIM shape (domain `interactive`), not
+  the paper's harness-editing evidence. Harness rounds are the paper path.
 - The eval suite is scripted; model-backed improvement is not automatically
-  measured. `sim_harn provider test` and `run --policy model` are manual.
+  measured. `sim_harn provider test` and chat are manual.
 - The UI was visually checked on this host; Fedora/Ubuntu support is a packaging
   claim (XDG paths, browser fallback), not a tested distro matrix.
 - `sim_harn run --split` records the intended split in the manifest; only `eval`

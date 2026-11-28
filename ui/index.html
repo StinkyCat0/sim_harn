@@ -17,7 +17,8 @@
         </div>
       </div>
       <nav id="tabs" role="tablist">
-        <button data-tab="runs" class="active">Runs</button>
+        <button data-tab="chat" class="active">Chat</button>
+        <button data-tab="runs">Runs</button>
         <button data-tab="evals">Evals</button>
         <button data-tab="sim">SIM</button>
         <button data-tab="sandbox">Sandbox</button>
@@ -27,7 +28,29 @@
     </header>
 
     <main>
-      <section id="panel-runs" class="panel active">
+      <section id="panel-chat" class="panel active">
+        <div class="row">
+          <h2>Chat</h2>
+          <span id="chat-session" class="badge">new session</span>
+        </div>
+        <div class="row">
+          <label>Harness
+            <select id="chat-harness" aria-label="harness bundle"></select>
+          </label>
+          <button type="button" id="chat-new" class="ghost">New session</button>
+          <button type="button" id="chat-sim" class="ghost">View SIM</button>
+        </div>
+        <div id="chat-log" class="chat-log box">
+          <p class="muted">Ask for a change, a diagnosis, or a test run. Tools operate on this repository.</p>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <textarea id="chat-prompt" rows="3" placeholder="e.g. find why the schema test fails and fix it" aria-label="prompt"></textarea>
+          <button type="submit">Send</button>
+        </form>
+        <div id="chat-status" class="muted"></div>
+      </section>
+
+      <section id="panel-runs" class="panel">
         <div class="split">
           <aside>
             <h2>Runs</h2>

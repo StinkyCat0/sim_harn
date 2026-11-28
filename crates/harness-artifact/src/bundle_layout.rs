@@ -52,7 +52,7 @@ pub fn init_bundle(state_root: &Path, id: &BundleId, domain: &str) -> std::io::R
     std::fs::write(root.join(HARNESS_FILE), encoded)?;
     std::fs::write(
         root.join(SYSTEM_FILE),
-        "You are a coding agent inside a disposable workspace. Read before editing, use the narrowest tool that fits, and never claim a result you did not observe.\n",
+        "You are a coding agent working inside the user's repository. Read the code before editing, use the narrowest tool that fits, run a verifier after a change, and never claim a result you did not observe. Keep changes small and explain them in a short final report.\n",
     )?;
     std::fs::write(
         root.join(TASK_FILE),

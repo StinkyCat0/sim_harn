@@ -16,6 +16,10 @@ use harness_schema::{EvalReport, RunManifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod chat;
+
+pub use chat::{chat_once, ChatError, ChatOutcome};
+
 #[derive(Clone)]
 struct AppState {
     root: Arc<PathBuf>,
@@ -34,6 +38,8 @@ pub fn router(root: PathBuf) -> Router {
         .route("/api/provider", get(provider_get).post(provider_set))
         .route("/api/provider/test", post(provider_test))
         .route("/api/tools", get(tools))
+        .route("/api/harnesses", get(harnesses))
+        .route("/api/chat", post(chat_turn))
         .route("/api/runs", get(runs))
         .route("/api/runs/{id}", get(run))
         .route("/api/runs/{id}/trace", get(run_trace))
@@ -180,6 +186,45 @@ async fn provider_test() -> Result<Json<Value>, (StatusCode, String)> {
 
 async fn tools() -> Json<Value> {
     Json(json!(harness_tools::catalog()))
+}
+
+async fn harnesses(State(state): State<AppState>) -> Json<Value> {
+    Json(json!(chat::list_harnesses(&state.root)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatRequest {
+    prompt: String,
+    session: Option<String>,
+    harness: Option<String>,
+    policy: Option<String>,
+}
+
+async fn chat_turn(
+    State(state): State<AppState>,
+    Json(request): Json<ChatRequest>,
+) -> Result<Json<ChatOutcome>, (StatusCode, String)> {
+    let root = (*state.root).clone();
+    let model = request.policy.as_deref() != Some("scripted");
+    let outcome = tokio::task::spawn_blocking(move || {
+        chat::chat_once(
+            &root,
+            &request.prompt,
+            request.session.as_deref(),
+            request.harness.as_deref(),
+            model,
+        )
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    match outcome {
+        Ok(outcome) => Ok(Json(outcome)),
+        Err(error @ (ChatError::NoProvider | ChatError::BadRequest(_))) => {
+            Err((StatusCode::BAD_REQUEST, error.to_string()))
+        }
+        Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+    }
 }
 
 async fn runs(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
@@ -461,4 +506,74 @@ fn data_home() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_schema::{schema_document, validate};
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("daemon-chat-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scripted_chat_persists_sessions_and_traces() {
+        let root = temp_root("session");
+        chat::seed_harness(&root).unwrap();
+        let first = chat::chat_scripted(&root, "survey the workspace", None).unwrap();
+        assert_eq!(first.status, "completed", "{}", first.reason);
+        assert_eq!(first.text.as_deref(), Some("scripted chat turn complete"));
+        assert!(first.tool_calls >= 1);
+        let session_path = root
+            .join(".sim_harn/sessions")
+            .join(format!("{}.json", first.session_id));
+        assert!(session_path.is_file());
+
+        let second =
+            chat::chat_scripted(&root, "survey it again", Some(&first.session_id)).unwrap();
+        assert_eq!(second.session_id, first.session_id);
+        assert_ne!(second.run_id, first.run_id);
+
+        let sim = harness_sim::load_record(std::path::Path::new(&second.sim_path)).unwrap();
+        assert_eq!(sim.problems.len(), 1);
+        assert_eq!(sim.problems[0].attempts.len(), 2);
+        assert_eq!(sim.problems[0].attempts[0].domain, "interactive");
+        assert!(sim.problems[0].attempts[0].total >= 1);
+
+        let session: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let users = session["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event"]["type"] == "user")
+            .count();
+        assert_eq!(users, 2, "session must keep both prompts: {session}");
+
+        let schema = schema_document::document("harness/trace-record.schema.json").unwrap();
+        let trace = std::fs::read_to_string(
+            root.join(".sim_harn/runs")
+                .join(second.run_id.as_str())
+                .join("trace.jsonl"),
+        )
+        .unwrap();
+        for line in trace.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            validate(&schema, &value).unwrap_or_else(|errors| panic!("{errors:?}"));
+        }
+        assert!(root
+            .join(".sim_harn/runs")
+            .join(first.run_id.as_str())
+            .join("manifest.json")
+            .is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
