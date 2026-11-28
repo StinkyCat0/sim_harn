@@ -258,8 +258,10 @@ port instead.
 The native window is the desktop build: one process, four tabs (Chat, Runs,
 SIM, Provider), GTK3 over hand-written FFI, no Electron or browser dependency.
 It needs GTK3 at build time and a display at run time. The Chat tab runs the
-same full loop, keeps the session in memory, and has Send/Stop with a live
-status line for thinking, tool steps, completion, and errors.
+same full loop and has Send/Stop with a live status line for thinking, tool
+steps, completion, and errors. A Sessions tab lists stored transcripts and
+resumes one by id; an Approve prefix field records a session grant after a
+turn reports an approval requirement.
 
 `sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. The web UI
 adds the inspector tabs: Runs, Evals, SIM, Sandbox, and Provider.
