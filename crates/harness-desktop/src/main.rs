@@ -70,6 +70,8 @@ extern "C" {
     fn gtk_widget_show_all(widget: *mut c_void);
     fn gtk_widget_set_sensitive(widget: *mut c_void, sensitive: c_int);
     fn gtk_widget_set_name(widget: *mut c_void, name: *const c_char);
+    fn gtk_widget_set_no_show_all(widget: *mut c_void, no_show_all: c_int);
+    fn gtk_widget_set_visible(widget: *mut c_void, visible: c_int);
     fn gtk_widget_set_margin_start(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_end(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_top(widget: *mut c_void, margin: c_int);
@@ -129,6 +131,7 @@ struct App {
     chat_stop: *mut c_void,
     chat_status: *mut c_void,
     approval_entry: *mut c_void,
+    approval_row: *mut c_void,
     chat_cancel: Arc<AtomicBool>,
     chat_log: String,
     chat_busy: bool,
@@ -171,6 +174,7 @@ struct ChatDone {
     tokens_out: u32,
     estimated_cost_usd: f64,
     approvals_required: u32,
+    pending_approvals: Vec<harness_loop::run_report::PendingApproval>,
 }
 
 impl App {
@@ -185,6 +189,7 @@ impl App {
             chat_stop: std::ptr::null_mut(),
             chat_status: std::ptr::null_mut(),
             approval_entry: std::ptr::null_mut(),
+            approval_row: std::ptr::null_mut(),
             chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_log,
             chat_busy: false,
@@ -301,6 +306,14 @@ unsafe fn app_mut(data: *mut c_void) -> &'static mut App {
     }
 }
 
+unsafe fn set_approval_visible(app: &App, visible: bool) {
+    if app.approval_row.is_null() {
+        return;
+    }
+    gtk_widget_set_no_show_all(app.approval_row, if visible { 0 } else { 1 });
+    gtk_widget_set_visible(app.approval_row, if visible { 1 } else { 0 });
+}
+
 unsafe fn set_chat_status(app: &App, text: &str) {
     if !app.chat_status.is_null() {
         gtk_label_set_text(app.chat_status, cstring(text).as_ptr());
@@ -409,6 +422,7 @@ unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.session = None;
+    set_approval_visible(app, false);
     app.chat_log = chat_intro(&app.root);
     set_buffer_text(app.chat_history, &app.chat_log);
     set_chat_status(app, "new session");
@@ -535,22 +549,48 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                         },
                         done.run_id, done.session_id
                     ));
-                    set_chat_status(
-                        app,
-                        &format!(
-                            "{} · {} turn(s) · {} tool(s) · {} ms · ~${:.4}{}",
-                            done.status,
-                            done.turns,
-                            done.tool_calls,
-                            done.duration_ms,
-                            done.estimated_cost_usd,
-                            if done.approvals_required > 0 {
-                                format!(" · {} approval(s) need a prefix", done.approvals_required)
-                            } else {
-                                String::new()
-                            }
-                        ),
-                    );
+                    if let Some(pending) = done.pending_approvals.first() {
+                        if let Some(command) = pending
+                            .arguments
+                            .get("command")
+                            .and_then(|value| value.as_str())
+                        {
+                            set_entry_text(app.approval_entry, command);
+                            set_chat_status(
+                                app,
+                                &format!(
+                                    "approval needed for {}: {} — click Approve",
+                                    pending.tool, command
+                                ),
+                            );
+                        } else {
+                            set_entry_text(app.approval_entry, &pending.tool);
+                            set_chat_status(
+                                app,
+                                &format!("approval needed for {} — click Approve", pending.tool),
+                            );
+                        }
+                    } else {
+                        set_chat_status(
+                            app,
+                            &format!(
+                                "{} · {} turn(s) · {} tool(s) · {} ms · ~${:.4}{}",
+                                done.status,
+                                done.turns,
+                                done.tool_calls,
+                                done.duration_ms,
+                                done.estimated_cost_usd,
+                                if done.approvals_required > 0 {
+                                    format!(
+                                        " · {} approval(s) need a prefix",
+                                        done.approvals_required
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        );
+                    }
                 }
                 Some(Err(message)) => {
                     app.chat_append(&format!("error: {message}\n\n"));
@@ -621,6 +661,7 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         tokens_out: outcome.tokens_out,
         estimated_cost_usd: outcome.estimated_cost_usd,
         approvals_required: outcome.approvals_required,
+        pending_approvals: outcome.pending_approvals.clone(),
     }
 }
 
@@ -927,6 +968,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(approval_row, approval_entry, 1, 1, 0);
     gtk_box_pack_start(approval_row, chat_approve, 0, 0, 0);
     gtk_box_pack_start(chat_page, approval_row, 0, 0, 0);
+    gtk_widget_set_no_show_all(approval_row, 1);
+    gtk_widget_set_visible(approval_row, 0);
     gtk_box_pack_start(chat_page, chat_row, 0, 0, 0);
     let chat_status = gtk_label_new(cstring("ready").as_ptr());
     style_widget(chat_status, "status");
@@ -999,6 +1042,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.chat_stop = chat_stop;
     app.chat_status = chat_status;
     app.approval_entry = approval_entry;
+    app.approval_row = approval_row;
     app.runs_buffer = runs_buffer;
     app.session_entry = session_entry;
     app.sessions_buffer = sessions_buffer;

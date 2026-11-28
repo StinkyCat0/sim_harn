@@ -113,6 +113,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
     let mut tool_calls: u32 = 0;
     let mut blocked: u32 = 0;
     let mut approvals_required: u32 = 0;
+    let mut pending_approvals: Vec<crate::run_report::PendingApproval> = Vec::new();
     let mut redactions: u32 = 0;
     let mut verifications: Vec<Verification> = Vec::new();
     let mut stall = StallDetector::default();
@@ -377,6 +378,11 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                             }
                             Interception::ApprovalRequired { detail } => {
                                 approvals_required += 1;
+                                pending_approvals.push(crate::run_report::PendingApproval {
+                                    tool: tool.clone(),
+                                    arguments: arguments.clone(),
+                                    reason: detail.clone(),
+                                });
                                 kind = StepKind::Guard;
                                 let record = TraceRecord::GuardVerdict {
                                     v: 1,
@@ -670,6 +676,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         children: Vec::new(),
         blocked,
         approvals_required,
+        pending_approvals,
         redactions,
         verifications,
         trace_path: ctx.trace.path().to_path_buf(),
@@ -772,6 +779,7 @@ fn report_without_trace(
         children: Vec::new(),
         blocked: 0,
         approvals_required: 0,
+        pending_approvals: Vec::new(),
         redactions: 0,
         verifications: Vec::new(),
         trace_path: ctx.trace.path().to_path_buf(),

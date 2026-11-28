@@ -91,10 +91,15 @@ fn granted(rules: &GuardRules, tool: &str, command: &str) -> bool {
 /// grants are narrower: a token-boundary prefix, and no shell composition after
 /// it. This prevents `git push` from approving `git push; rm -rf target`.
 fn command_prefix_matches(command: &str, grant: &str) -> bool {
+    let command = command.trim_start().to_ascii_lowercase();
+    // An operator can approve the exact command they saw, even when it contains
+    // shell composition. This is not a prefix and does not approve variants.
+    if command == grant.trim() {
+        return true;
+    }
     if grant.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']) {
         return false;
     }
-    let command = command.trim_start().to_ascii_lowercase();
     if !command.starts_with(grant) {
         return false;
     }
@@ -311,6 +316,24 @@ mod tests {
         );
         assert_eq!(
             check(&shell_tool, &shell("git pushy"), &rules),
+            Verdict::RequireApproval
+        );
+    }
+
+    #[test]
+    fn an_exact_command_grant_is_narrow() {
+        let rules = GuardRules {
+            approved: vec!["touch a && rm a".into()],
+            allow_destructive: false,
+            soft_guard: true,
+        };
+        let shell_tool = descriptor("shell", SideEffect::Exec);
+        assert_eq!(
+            check(&shell_tool, &shell("touch a && rm a"), &rules),
+            Verdict::Allow
+        );
+        assert_eq!(
+            check(&shell_tool, &shell("touch a && rm b"), &rules),
             Verdict::RequireApproval
         );
     }

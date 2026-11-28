@@ -26,6 +26,14 @@ pub struct SubRun {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    pub tool: String,
+    pub arguments: serde_json::Value,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunReport {
     pub run_id: RunId,
     pub status: RunStatus,
@@ -46,6 +54,8 @@ pub struct RunReport {
     pub children: Vec<SubRun>,
     pub blocked: u32,
     pub approvals_required: u32,
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
     pub redactions: u32,
     pub verifications: Vec<Verification>,
     pub trace_path: PathBuf,
@@ -71,6 +81,9 @@ impl RunReport {
         for step in &mut self.steps {
             scrub(&mut step.label);
             scrub(&mut step.detail);
+        }
+        for approval in &mut self.pending_approvals {
+            scrub(&mut approval.reason);
         }
         for verification in &mut self.verifications {
             scrub(&mut verification.command);

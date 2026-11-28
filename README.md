@@ -235,7 +235,9 @@ you> find why the schema test fails and fix it
   `interrupted` instead of silently losing it. Session turns take a cross-process
   lock, so a second client gets `409 busy` rather than racing the transcript.
 - `/approve` stores an operator grant on the session; `/undo` restores the
-  snapshot taken before the last turn. The web UI exposes both.
+  snapshot taken before the last turn. When a turn needs approval, the web and
+  native UIs reveal a prefilled approval control with the exact tool/command
+  and a single click to grant and retry.
 - Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
   `View SIM` in the UI opens the session ledger: one problem named from the
   first task, one attempt per turn, accepted/passed/tool counts, provenance.

@@ -71,6 +71,7 @@ pub struct ChatOutcome {
     pub estimated_cost_usd: f64,
     pub blocked: u32,
     pub approvals_required: u32,
+    pub pending_approvals: Vec<harness_loop::run_report::PendingApproval>,
     pub trace_path: String,
     pub sim_path: String,
     /// Snapshot taken before the run, the baseline `undo` restores.
@@ -388,6 +389,7 @@ pub fn chat_once_with(
         estimated_cost_usd: estimate_cost_usd(&label.model, report.tokens_in, report.tokens_out),
         blocked: report.blocked,
         approvals_required: report.approvals_required,
+        pending_approvals: report.pending_approvals.clone(),
         trace_path: report.trace_path.display().to_string(),
         sim_path: sim_path.display().to_string(),
         snapshot: stored_snapshot,

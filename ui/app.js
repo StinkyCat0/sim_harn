@@ -322,20 +322,28 @@ function showUndo(view, snapshotId) {
 
 function showApproval(outcome) {
   const steps = Array.isArray(outcome.steps) ? outcome.steps : [];
+  const pending = Array.isArray(outcome.pendingApprovals) ? outcome.pendingApprovals[0] : null;
   const guard = [...steps].reverse().find((step) => {
     const type = stepType(step);
     return /guard/i.test(type) || /approval|denied/i.test(String(step.detail || ""));
   });
   const hint = $("#chat-approval-hint");
-  if (guard) hint.textContent = `${stepType(guard)} · ${guard.label || ""}: ${String(guard.detail || "").slice(0, 600)}`;
-  else hint.textContent = `${outcome.approvalsRequired || 1} step(s) need approval before the turn can continue.`;
+  const command = pending?.arguments?.command;
+  if (pending) {
+    hint.textContent = `${pending.tool}: ${command || JSON.stringify(pending.arguments || {})} — ${pending.reason}`;
+  } else if (guard) {
+    hint.textContent = `${stepType(guard)} · ${guard.label || ""}: ${String(guard.detail || "").slice(0, 600)}`;
+  } else {
+    hint.textContent = `${outcome.approvalsRequired || 1} step(s) need approval before the turn can continue.`;
+  }
   chatState.approval = {
     sessionId: outcome.sessionId || chatState.session,
     prompt: chatState.lastPrompt,
   };
   $("#chat-approval").classList.remove("hidden");
-  $("#chat-approval-prefix").value = "";
-  $("#chat-approval-prefix").focus();
+  const prefix = $("#chat-approval-prefix");
+  prefix.value = command || pending?.tool || "";
+  prefix.focus();
 }
 
 function failTurn(view, message) {
