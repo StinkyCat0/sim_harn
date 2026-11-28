@@ -207,26 +207,52 @@ completion wrapper: the model receives the assembled context, can call the
 built-in tools, and every turn is traced.
 
 ```text
-$ sim_harn chat
-sim_harn chat · OpenAi · gpt-4o-mini · /help for commands
-you> find why the schema test fails and fix it
-...
-[completed · 4 turn(s) · 6 tool call(s) · 12 step(s)]
-  ok     tool     read_file
-  ok     tool     shell
-  ...
-  trace: .sim_harn/runs/run-.../trace.jsonl
-  sim:   .sim_harn/sim/s-....json
+╭───────────────────────────────────────────╮
+│ ✻ sim_harn chat                           │
+│ /help for commands · Ctrl-J for a newline │
+╰───────────────────────────────────────────╯
+
+> find why the schema test fails and fix it
+
+● The fixture omits `simPath`; I made it optional and reran the test.
+
+  ⎿ [completed · 4 turn(s) · 6 tool call(s) · 12 step(s)]
+      ok     tool     read_file
+      ok     tool     shell
+    trace: .sim_harn/runs/run-.../trace.jsonl
+────────────────────────────────────────────────────────────
+> _
+────────────────────────────────────────────────────────────
+ gpt-4o-mini · ~/src/repo · ⎇ main              ctx 1.2k/4.1k 29%
 ```
+
+On a terminal, chat is full-screen: the transcript fills the window above a
+ruled prompt box, and the status bar shows the model, project folder, git
+branch, and the last turn's context usage against that turn's context window
+(sized per model). Your messages are cyan, the agent's green; replies render
+markdown (headings, emphasis, inline and fenced code, lists, quotes, rules,
+tables, links). `NO_COLOR` keeps bold/dim/italic only.
+Keys: Enter sends, Ctrl-J or Alt-Enter adds a newline, ↑/↓ and PgUp/PgDn
+scroll (so does the mouse wheel in terminals that map it to arrows), Esc jumps
+to the newest output, Ctrl-C twice quits. Typing `/` opens command
+suggestions: ↑/↓ select, Tab completes, Enter runs; after `/sim ` or
+`/sim-attempts ` it suggests SIM ledger ids. With stdin or stdout piped, chat
+falls back to a plain `you>` line REPL with the same commands.
 
 - Tools operate on the current repository: `read_file`, `edit_file`,
   `write_file`, `list_dir`, `search`, `shell`.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
-- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/history`,
-  `/approve <prefix>`, `/undo`, `/files`, `/exit`; `!!` repeats the last input
-  and `!N` repeats history entry N. Input history persists in
-  `.sim_harn/chat_history` (mode 0600).
+- Commands: `/help`, `/new`, `/session`, `/model`, `/sim [id]`,
+  `/sim-attempts [id]`, `/sim-list`, `/history`, `/approve <prefix>`, `/undo`,
+  `/files`, `/exit`; `!!` repeats the last input and `!N` repeats history
+  entry N. Input history persists in `.sim_harn/chat_history` (mode 0600).
+- The SIM commands show what the desktop SIM tab shows, for the current
+  session or any ledger id under `.sim_harn/sim`: `/sim` the overview (next id,
+  carried-from, aliases, one line per problem with its latest attempt),
+  `/sim-attempts` every attempt (round, sample, accepted/backfilled,
+  passed/total, domain, predicted/fixed/missed, what, files, run and policy),
+  `/sim-list` the ledgers on disk with problem and attempt counts.
 - The CLI and web UI run chat turns as daemon jobs: the web UI shows live
   steps, offers Stop, and persists the session id so a page reload can resume it.
 - `/approve` stores an operator grant on the session; `/undo` restores the

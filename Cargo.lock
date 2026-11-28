@@ -270,6 +270,7 @@ dependencies = [
  "harness-schema",
  "harness-sim",
  "harness-tools",
+ "libc",
  "serde",
  "serde_json",
 ]

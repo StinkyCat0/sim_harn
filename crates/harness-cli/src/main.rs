@@ -32,6 +32,11 @@ macro_rules! print {
     }};
 }
 
+mod chat;
+mod chat_tui;
+mod markdown;
+mod term;
+
 const HELP: &str = "\
 sim_harn — a verbose coding-agent harness
 
@@ -75,7 +80,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("init") => init(&args[1..]),
-        Some("chat") => chat(&args[1..]),
+        Some("chat") => chat::run(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("eval") => eval(&args[1..]),
         Some("improve") => improve(&args[1..]),
@@ -379,252 +384,6 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), String> 
     }
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
     std::fs::write(run_dir.join("manifest.json"), bytes).map_err(|error| error.to_string())
-}
-
-fn load_chat_history(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|text| {
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn save_chat_history(path: &Path, history: &[String]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut text = history.join("\n");
-    text.push('\n');
-    if std::fs::write(path, text).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-    }
-}
-
-/// Interactive coding session. One process, one conversation; `/new` starts a
-/// fresh transcript, `--session` resumes a stored one.
-fn chat(args: &[String]) -> ExitCode {
-    let harness = flag(args, "--harness");
-    let mut session = flag(args, "--session").map(str::to_string);
-    let mut last_files: Vec<String> = Vec::new();
-    let root = match cwd() {
-        Ok(root) => root,
-        Err(code) => return code,
-    };
-    let history_path = root.join(".sim_harn").join("chat_history");
-    let mut history = load_chat_history(&history_path);
-    match harness_provider::resolve() {
-        Some(resolved) => println!(
-            "sim_harn chat · {:?} · {} · /help for commands",
-            resolved.config.kind, resolved.config.model
-        ),
-        None => println!(
-            "sim_harn chat · no provider configured · save a key in the Provider tab, export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY, or run `sim_harn login anthropic|openai`"
-        ),
-    }
-    if !root.join("harness").is_dir() {
-        println!("no harness yet; the first turn creates harness/coding-default");
-    }
-
-    loop {
-        print!("you> ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let read = std::io::stdin().read_line(&mut line);
-        match read {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("\nsim_harn chat: {error}");
-                return ExitCode::from(RUN_FAILED);
-            }
-        }
-        let raw = line.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let prompt = if raw == "!!" {
-            match history.last() {
-                Some(last) => last.clone(),
-                None => {
-                    println!("no previous input");
-                    continue;
-                }
-            }
-        } else if let Some(index) = raw
-            .strip_prefix('!')
-            .and_then(|value| value.parse::<usize>().ok())
-        {
-            match index.checked_sub(1).and_then(|index| history.get(index)) {
-                Some(entry) => entry.clone(),
-                None => {
-                    println!("history entry {index} does not exist");
-                    continue;
-                }
-            }
-        } else {
-            raw.to_string()
-        };
-        if raw != "!!" && !raw.starts_with('!') {
-            history.push(prompt.clone());
-            if history.len() > 500 {
-                history.drain(..history.len() - 500);
-            }
-            save_chat_history(&history_path, &history);
-        }
-        match prompt.as_str() {
-            "/exit" | "/quit" => break,
-            "/history" => {
-                let start = history.len().saturating_sub(20);
-                for (index, entry) in history.iter().enumerate().skip(start) {
-                    println!("{:>4}  {entry}", index + 1);
-                }
-                continue;
-            }
-            "/help" => {
-                println!(
-                    "commands: /help, /new, /session, /model, /sim, /history, /approve <prefix>, /undo, /files, /exit\n\
-                     `!!` repeats the last input and `!N` repeats history entry N.\n\
-                     anything else is sent to the agent with tools enabled."
-                );
-                continue;
-            }
-            "/new" => {
-                session = None;
-                println!("new session");
-                continue;
-            }
-            "/session" => {
-                println!("{}", session.as_deref().unwrap_or("(not started)"));
-                continue;
-            }
-            "/sim" => {
-                let Some(id) = session.as_deref() else {
-                    println!("no session yet");
-                    continue;
-                };
-                let path = root
-                    .join(".sim_harn")
-                    .join("sim")
-                    .join(format!("{id}.json"));
-                match harness_sim::load_record(&path) {
-                    Ok(record) => print_sim(&record),
-                    Err(error) => println!("no session SIM yet: {error}"),
-                }
-                continue;
-            }
-            p if p.starts_with("/approve ") => {
-                let Some(id) = session.as_deref() else {
-                    println!("no session yet");
-                    continue;
-                };
-                let prefix = p.trim_start_matches("/approve ").trim();
-                if prefix.is_empty() {
-                    println!("usage: /approve <tool name or command prefix>");
-                    continue;
-                }
-                match harness_daemon::chat::approve_session(&root, id, prefix) {
-                    Ok(grants) => {
-                        println!("approved {:?}; grants: {:?}", prefix, grants);
-                        println!("resend the request to use the grant");
-                    }
-                    Err(error) => println!("approve failed: {error}"),
-                }
-                continue;
-            }
-            "/undo" => {
-                let Some(id) = session.as_deref() else {
-                    println!("no session yet");
-                    continue;
-                };
-                match harness_daemon::chat::undo_session(&root, id) {
-                    Ok(snapshot) => {
-                        println!("restored snapshot {snapshot}");
-                        last_files.clear();
-                    }
-                    Err(error) => println!("undo failed: {error}"),
-                }
-                continue;
-            }
-            "/files" => {
-                if last_files.is_empty() {
-                    println!("no file changes recorded in the last turn");
-                } else {
-                    for path in &last_files {
-                        println!("{path}");
-                    }
-                }
-                continue;
-            }
-            "/model" => {
-                match harness_provider::resolve() {
-                    Some(resolved) => println!(
-                        "{:?} · {} · {}",
-                        resolved.config.kind, resolved.config.model, resolved.config.base_url
-                    ),
-                    None => println!("no provider configured"),
-                }
-                continue;
-            }
-            _ => {}
-        }
-
-        match harness_daemon::chat_once(&root, &prompt, session.as_deref(), harness, true) {
-            Ok(outcome) => {
-                session = Some(outcome.session_id.clone());
-                match &outcome.text {
-                    Some(text) => println!("\n{text}\n"),
-                    None => println!("\n{}\n", outcome.reason),
-                }
-                let failed_steps: Vec<_> = outcome.steps.iter().filter(|step| !step.ok).collect();
-                println!(
-                    "[{} · {} turn(s) · {} tool call(s) · {} step(s){}]",
-                    outcome.status,
-                    outcome.turns,
-                    outcome.tool_calls,
-                    outcome.steps.len(),
-                    if failed_steps.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {} failed", failed_steps.len())
-                    }
-                );
-                for step in &outcome.steps {
-                    if matches!(step.kind.as_str(), "tool" | "guard" | "verify") {
-                        println!(
-                            "  {:<6} {:<8} {}",
-                            if step.ok { "ok" } else { "FAIL" },
-                            step.kind,
-                            step.label
-                        );
-                    }
-                }
-                println!("  trace: {}\n", outcome.trace_path);
-                println!("  sim:   {}\n", outcome.sim_path);
-                last_files = outcome.files_changed.clone();
-                if !last_files.is_empty() {
-                    println!("  changed: {}", last_files.join(", "));
-                }
-                if let Some(snapshot) = &outcome.snapshot {
-                    println!("  undo: /undo (snapshot {snapshot})");
-                }
-            }
-            Err(harness_daemon::ChatError::NoProvider) => {
-                eprintln!("sim_harn chat: no provider configured");
-                return ExitCode::from(RUN_FAILED);
-            }
-            Err(error) => {
-                eprintln!("sim_harn chat: {error}");
-            }
-        }
-    }
-    ExitCode::SUCCESS
 }
 
 fn eval(args: &[String]) -> ExitCode {
@@ -1075,7 +834,7 @@ fn sim(args: &[String]) -> ExitCode {
                 .join(format!("{run_id}.json"));
             match harness_sim::load_record(&path) {
                 Ok(sim) => {
-                    print_sim(&sim);
+                    print!("{}", format_sim(&sim));
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
@@ -1095,29 +854,35 @@ fn sim(args: &[String]) -> ExitCode {
     }
 }
 
-fn print_sim(sim: &SimRecord) {
-    println!(
+fn format_sim(sim: &SimRecord) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "nextId={} problems={} aliases={}",
         sim.next_id,
         sim.problems.len(),
         sim.aliases.len()
     );
     if let Some(carried) = &sim.carried_from {
-        println!(
+        let _ = writeln!(
+            out,
             "carriedFrom arm={} domain={} into={}",
             carried.arm, carried.domain, carried.into
         );
     }
     for (from, to) in &sim.aliases {
-        println!("alias {from} -> {to}");
+        let _ = writeln!(out, "alias {from} -> {to}");
     }
     for problem in &sim.problems {
-        println!(
+        let _ = writeln!(
+            out,
             "{} {} (opened round {})",
             problem.id, problem.name, problem.opened_round
         );
         for attempt in &problem.attempts {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {} round={} sample={} accepted={} passed={}/{}{}{}",
                 attempt.attempt_id,
                 attempt.round,
@@ -1148,6 +913,7 @@ fn print_sim(sim: &SimRecord) {
             );
         }
     }
+    out
 }
 
 fn sim_continue(args: &[String]) -> ExitCode {
