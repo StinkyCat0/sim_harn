@@ -1,4 +1,5 @@
-//! One blocking HTTP POST with a 120 second ceiling.
+//! One blocking HTTP POST with a 10 minute ceiling, long enough for a reply
+//! at the largest `maxTokens` a preset allows.
 //!
 //! Failures are strings because that is the transport contract; retryability
 //! is encoded in the prefix (`HTTP 429: ...`, `transport: ...`) and decided in
@@ -24,7 +25,7 @@ pub struct Http;
 
 impl Http {
     fn attempt(url: &str, headers: &[(&str, String)], body: &Value) -> Result<Value, String> {
-        let mut request = ureq::post(url).timeout(Duration::from_secs(120));
+        let mut request = ureq::post(url).timeout(Duration::from_secs(600));
         for (name, value) in headers {
             request = request.set(name, value);
         }

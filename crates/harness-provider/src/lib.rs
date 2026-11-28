@@ -143,6 +143,7 @@ mod tests {
             api_key: "sk-test".into(),
             max_tokens: 64,
             auth: AuthMode::ApiKey,
+            context_window: 4096,
         }
     }
 

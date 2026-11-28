@@ -237,11 +237,19 @@ pub fn chat_once_with(
     )
     .map_err(|error| ChatError::Io(error.to_string()))?;
     ctx.history = chat_session.events.clone();
+    // The bundle sets the harness's context ceiling; a model session is also
+    // held to the model's own window, with its reply ceiling kept free.
+    let (budget_tokens, reserve_tokens) = match &provider {
+        Some(config) => config.fit_window(profile.context_budget_tokens),
+        None => (profile.context_budget_tokens, profile.reserve_tokens),
+    };
+    let defaults = Config::default();
     ctx.config = Config {
         system_prompt: profile.system_prompt.clone(),
-        budget_tokens: profile.context_budget_tokens,
-        reserve_tokens: profile.reserve_tokens,
-        ..Config::default()
+        budget_tokens,
+        reserve_tokens,
+        max_tool_tokens: ((budget_tokens - reserve_tokens) / 16).max(defaults.max_tool_tokens),
+        ..defaults
     };
     ctx.budget = profile.budget.clone();
     ctx.domain = bundle.domain.clone();

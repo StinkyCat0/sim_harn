@@ -163,6 +163,16 @@ Presets: openai, chatgpt-subscription, anthropic, claude-subscription, gemini,
 openrouter, groq, deepseek, mistral, xai, together, ollama (local, key
 optional). Every preset is editable.
 
+Each preset carries its model's `contextWindow` and uses the model's largest
+reply as `maxTokens` (e.g. Claude Sonnet: 200,000 / 64,000; gpt-5.2-codex:
+400,000 / 128,000). Model-backed `chat` and `run` use the smaller of the
+bundle's context ceiling and the model's window, keep `maxTokens` free for the
+reply (at most half the window), and size tool results from the rest. The seed
+bundle's ceiling is 1,048,576 tokens, so the model's window decides unless a
+bundle lowers it. Override with
+`sim_harn provider set --context-window N --max-tokens N`; an older
+`provider.json` without `contextWindow` takes its preset's.
+
 ### Subscriptions: Claude Pro/Max, ChatGPT Plus/Pro
 
 A subscription replaces the API key with an OAuth login:

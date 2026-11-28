@@ -21,6 +21,11 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(root.join("prompts"))
 }
 
+/// The seed context ceiling: as large as any preset model's window, so a
+/// model run is bounded by its model (`ProviderConfig::fit_window`), not by
+/// the harness. A bundle edit may still lower it.
+pub const SEED_CONTEXT_TOKENS: u32 = 1_048_576;
+
 /// Create the seed bundle for `init`: three files, schema-valid, digestible.
 pub fn init_bundle(state_root: &Path, id: &BundleId, domain: &str) -> std::io::Result<PathBuf> {
     let root = state_root.join("harness").join(id.as_str());
@@ -40,11 +45,19 @@ pub fn init_bundle(state_root: &Path, id: &BundleId, domain: &str) -> std::io::R
             kind: harness_schema::MiddlewareKind::Context,
             config: harness_schema::MiddlewareConfig {
                 enabled: Some(true),
-                max_tokens: Some(8192),
+                max_tokens: Some(SEED_CONTEXT_TOKENS),
                 pattern: None,
             },
         }],
-        budget: harness_schema::Budget::default(),
+        budget: {
+            let defaults = harness_schema::Budget::default();
+            harness_schema::Budget {
+                max_context_tokens: SEED_CONTEXT_TOKENS,
+                // Every turn may fill the window.
+                max_total_tokens: SEED_CONTEXT_TOKENS.saturating_mul(defaults.max_turns),
+                ..defaults
+            }
+        },
         editable_surface: default_editable_surface(),
     };
     let encoded = serde_json::to_vec_pretty(&bundle)

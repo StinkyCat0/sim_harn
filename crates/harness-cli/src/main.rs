@@ -265,11 +265,17 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(RUN_FAILED);
         }
     };
+    // The bundle sets the harness's context ceiling; a model run is also held
+    // to the model's own window, with its reply ceiling kept free.
+    let (budget_tokens, reserve_tokens) = match &model_config {
+        Some(config) => config.fit_window(profile.context_budget_tokens),
+        None => (profile.context_budget_tokens, profile.reserve_tokens),
+    };
     ctx.config = Config {
         system_prompt: profile.system_prompt.clone(),
-        budget_tokens: profile.context_budget_tokens,
-        reserve_tokens: profile.reserve_tokens,
-        max_tool_tokens: 2000,
+        budget_tokens,
+        reserve_tokens,
+        max_tool_tokens: ((budget_tokens - reserve_tokens) / 16).max(2000),
         summarize_batch: 6,
         summary_max_tokens: 300,
         keep_recent: 6,
@@ -1259,6 +1265,8 @@ fn provider(args: &[String]) -> ExitCode {
                     println!("kind: {:?}", resolved.config.kind);
                     println!("model: {}", resolved.config.model);
                     println!("baseUrl: {}", resolved.config.base_url);
+                    println!("contextWindow: {}", resolved.config.context_window);
+                    println!("maxTokens: {}", resolved.config.max_tokens);
                     match Subscription::for_config(&resolved.config) {
                         Some(subscription) => {
                             println!("auth: {} subscription", subscription.label())
@@ -1329,6 +1337,9 @@ fn provider_set(args: &[String]) -> ExitCode {
     }
     if let Some(max) = flag(args, "--max-tokens").and_then(|value| value.parse().ok()) {
         config.max_tokens = max;
+    }
+    if let Some(window) = flag(args, "--context-window").and_then(|value| value.parse().ok()) {
+        config.context_window = window;
     }
     if let Err(error) = config.validate() {
         eprintln!("sim_harn provider set: {error}");
