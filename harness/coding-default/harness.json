@@ -1,0 +1,219 @@
+{
+  "v": 1,
+  "id": "coding-default",
+  "domain": "coding_source",
+  "promptPolicy": {
+    "systemFile": "prompts/system.md",
+    "taskTemplate": "prompts/task.md",
+    "stopRule": "Finish only after the narrowest verifier passes."
+  },
+  "toolCatalog": [
+    {
+      "name": "read_file",
+      "title": "Read file",
+      "description": "Read a UTF-8 text file from the workspace.\n\nWhen: before editing or reasoning about code you have not seen. Pass offset/limit for a large file instead of re-reading it whole.\nReturns: numbered lines plus the file's total line count.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "write_file",
+      "title": "Write file",
+      "description": "Create a file or replace it whole.\n\nWhen: only for new files or a deliberate full rewrite. For a change to an existing file use edit_file so the diff stays reviewable.\nReturns: bytes written and the resolved path.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "path": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "write",
+      "sandbox": "optional",
+      "approval": "policy",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "edit_file",
+      "title": "Edit file",
+      "description": "Replace one exact string in a file.\n\nWhen: include enough surrounding text for the match to be unique. If the text occurs more than once the call fails; pass replace_all only when every occurrence should change.\nReturns: number of replacements and the file's line count.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "type": "string"
+          },
+          "old": {
+            "type": "string"
+          },
+          "path": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "old",
+          "new"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "write",
+      "sandbox": "optional",
+      "approval": "policy",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "list_dir",
+      "title": "List directory",
+      "description": "List a directory tree by name.\n\nWhen: survey the layout before searching or reading. Depth 1 is one level; raise it only when the tree is small.\nReturns: sorted entries; directories end with a slash.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "maximum": 4,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "search",
+      "title": "Search",
+      "description": "Regex search across workspace text files.\n\nWhen: find definitions, call sites, and error strings. Skips .git, target, and node_modules. Case-sensitive unless the pattern uses (?i).\nReturns: path:line: text for each match, and the match count.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_results": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 10000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "shell",
+      "title": "Shell",
+      "description": "Run a shell command in the workspace.\n\nWhen: for builds, tests, and git. Prefer read_file, edit_file, and search for file work. Output is capped; a non-zero exit is reported, not treated as a tool failure.\nReturns: exit code, stdout, stderr, and wall time.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "timeout_s": {
+            "maximum": 120,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "exec",
+      "sandbox": "required",
+      "approval": "policy",
+      "timeoutMs": 120000,
+      "version": "1.0.0"
+    }
+  ],
+  "middleware": [
+    {
+      "id": "context_window",
+      "kind": "context",
+      "config": {
+        "enabled": true,
+        "maxTokens": 8192
+      }
+    }
+  ],
+  "budget": {
+    "maxTurns": 12,
+    "maxToolCalls": 24,
+    "maxContextTokens": 8192,
+    "maxTotalTokens": 120000,
+    "maxSeconds": 120,
+    "maxDepth": 2,
+    "stallAfter": 3
+  },
+  "editableSurface": [
+    "harness.json",
+    "prompts/system.md",
+    "prompts/task.md"
+  ]
+}
