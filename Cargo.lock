@@ -363,10 +363,13 @@ dependencies = [
 name = "harness-provider"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "harness-schema",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
+ "url",
 ]
 
 [[package]]

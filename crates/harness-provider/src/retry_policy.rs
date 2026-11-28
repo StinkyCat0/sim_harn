@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::http_transport::{Http, Transport};
 use crate::model_reply::ModelReply;
 use crate::provider_config::ProviderConfig;
+use crate::subscription::{credential, Subscription};
 use crate::{endpoint, headers, parse_reply, request_body};
 
 pub const MAX_ATTEMPTS: usize = 3;
@@ -78,8 +79,21 @@ pub fn complete_with(
     prompt: &str,
     tools: &[ToolDescriptor],
 ) -> Result<ModelReply, ProviderError> {
+    let credential = credential(config, transport).map_err(ProviderError::new)?;
     let body = request_body(config.kind, config, prompt, tools);
-    let raw = post_with_retry(transport, &endpoint(config), &headers(config), &body)?;
+    let raw = post_with_retry(
+        transport,
+        &endpoint(config),
+        &headers(config, &credential),
+        &body,
+    )
+    .map_err(|error| match Subscription::for_config(config) {
+        // A revoked or signed-out subscription: say how to recover.
+        Some(subscription) if error.message.starts_with("HTTP 401") => {
+            ProviderError::new(format!("{}; {}", error.message, subscription.login_hint()))
+        }
+        _ => error,
+    })?;
     parse_reply(config.kind, &raw).map_err(ProviderError::new)
 }
 

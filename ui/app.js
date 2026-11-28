@@ -427,7 +427,7 @@ async function loadProvider() {
         .map((preset) => `<option value="${escapeHtml(preset.id)}">${escapeHtml(preset.label)}</option>`)
         .join("");
     if (state.provider) {
-      $("#provider-state").innerHTML = `configured from <strong>${escapeHtml(state.source || "file")}</strong> · model <code>${escapeHtml(state.provider.model)}</code> · key ${state.provider.hasKey ? "stored" : "missing"}`;
+      $("#provider-state").innerHTML = `configured from <strong>${escapeHtml(state.source || "file")}</strong> · model <code>${escapeHtml(state.provider.model)}</code> · ${authSummary(state)}`;
       select.value = state.provider.preset || "";
       $("#model").value = state.provider.model || "";
       $("#base-url").value = state.provider.baseUrl || "";
@@ -437,6 +437,14 @@ async function loadProvider() {
   } catch (error) {
     $("#provider-state").textContent = error.message;
   }
+}
+
+function authSummary(state) {
+  if (state.provider.auth !== "subscription") return `key ${state.provider.hasKey ? "stored" : "missing"}`;
+  const id = state.provider.kind === "anthropic" ? "anthropic" : "openai";
+  const login = (state.subscriptions || []).find((item) => item.id === id);
+  if (!login?.loggedIn) return `${escapeHtml(login?.label || id)} subscription · not logged in, run <code>sim_harn login ${id}</code>`;
+  return `${escapeHtml(login.label)} subscription${login.email ? ` · ${escapeHtml(login.email)}` : ""}`;
 }
 
 $("#preset").addEventListener("change", () => {

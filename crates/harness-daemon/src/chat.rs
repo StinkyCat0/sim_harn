@@ -34,7 +34,7 @@ impl std::fmt::Display for ChatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ChatError::NoProvider => f.write_str(
-                "no provider configured: save a key in the Provider tab, or export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY",
+                "no provider configured: save a key in the Provider tab, export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY, or run `sim_harn login anthropic|openai`",
             ),
             ChatError::BadRequest(message) => f.write_str(message),
             ChatError::Io(message) => write!(f, "io: {message}"),
@@ -416,6 +416,7 @@ fn policy_label(kind: ProviderKind, model: &str) -> PolicyRef {
         ProviderKind::OpenAi => "openai",
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Gemini => "gemini",
+        ProviderKind::OpenAiCodex => "openai-codex",
     };
     PolicyRef {
         provider: provider.to_string(),

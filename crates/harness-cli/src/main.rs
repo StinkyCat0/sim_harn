@@ -10,7 +10,8 @@ use std::sync::Arc;
 use harness_core::{Clock, Config, StatePaths, SystemClock};
 use harness_eval::SplitName;
 use harness_loop::RunContext;
-use harness_provider::ProviderConfig;
+use harness_provider::subscription_login::{ChatGptBrowserLogin, ChatGptDeviceLogin, ClaudeLogin};
+use harness_provider::{ProviderConfig, Subscription};
 use harness_schema::{
     schema_document, validate, Budget, BundleId, PolicyRef, RunId, RunManifest, RunStatus,
     SimRecord, Split,
@@ -43,6 +44,8 @@ USAGE
   sim_harn sim show <runId>
   sim_harn sim continue --from <runId> --harness <path> --domain <domain>
   sim_harn provider show|test|set [flags]
+  sim_harn login anthropic|openai [--device]
+  sim_harn logout anthropic|openai
   sim_harn tool-serve --provider builtin|echo
   sim_harn serve
   sim_harn desktop
@@ -74,6 +77,8 @@ fn main() -> ExitCode {
         Some("inspect") => inspect(&args[1..]),
         Some("sim") => sim(&args[1..]),
         Some("provider") => provider(&args[1..]),
+        Some("login") => login(&args[1..]),
+        Some("logout") => logout(&args[1..]),
         Some("tool-serve") => tool_serve(&args[1..]),
         Some("serve") => daemon_serve(),
         Some("desktop") => daemon_desktop(),
@@ -141,6 +146,7 @@ fn policy_label(kind: harness_provider::ProviderKind, model: &str) -> PolicyRef 
         harness_provider::ProviderKind::OpenAi => "openai",
         harness_provider::ProviderKind::Anthropic => "anthropic",
         harness_provider::ProviderKind::Gemini => "gemini",
+        harness_provider::ProviderKind::OpenAiCodex => "openai-codex",
     };
     PolicyRef {
         provider: provider.to_string(),
@@ -374,7 +380,7 @@ fn chat(args: &[String]) -> ExitCode {
             resolved.config.kind, resolved.config.model
         ),
         None => println!(
-            "sim_harn chat · no provider configured · save a key in the Provider tab or export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY"
+            "sim_harn chat · no provider configured · save a key in the Provider tab, export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY, or run `sim_harn login anthropic|openai`"
         ),
     }
     if !root.join("harness").is_dir() {
@@ -773,21 +779,33 @@ fn sim_continue(args: &[String]) -> ExitCode {
 
 fn provider(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
-        Some("show") => match harness_provider::resolve() {
-            Some(resolved) => {
-                println!("source: {:?}", resolved.source);
-                println!("preset: {}", resolved.config.preset);
-                println!("kind: {:?}", resolved.config.kind);
-                println!("model: {}", resolved.config.model);
-                println!("baseUrl: {}", resolved.config.base_url);
-                println!("hasKey: {}", !resolved.config.api_key.is_empty());
-                ExitCode::SUCCESS
+        Some("show") => {
+            match harness_provider::resolve() {
+                Some(resolved) => {
+                    println!("source: {:?}", resolved.source);
+                    println!("preset: {}", resolved.config.preset);
+                    println!("kind: {:?}", resolved.config.kind);
+                    println!("model: {}", resolved.config.model);
+                    println!("baseUrl: {}", resolved.config.base_url);
+                    match Subscription::for_config(&resolved.config) {
+                        Some(subscription) => {
+                            println!("auth: {} subscription", subscription.label())
+                        }
+                        None => println!("hasKey: {}", !resolved.config.api_key.is_empty()),
+                    }
+                }
+                None => println!("no provider configured (provider.json or environment)"),
             }
-            None => {
-                println!("no provider configured (provider.json or environment)");
-                ExitCode::SUCCESS
+            for subscription in Subscription::ALL {
+                let status = harness_provider::subscription::status(subscription);
+                match (status.logged_in, status.email) {
+                    (true, Some(email)) => println!("login {}: {email}", status.id),
+                    (true, None) => println!("login {}: yes", status.id),
+                    (false, _) => println!("login {}: no", status.id),
+                }
             }
-        },
+            ExitCode::SUCCESS
+        }
         Some("test") => {
             let Some(resolved) = harness_provider::resolve() else {
                 eprintln!("sim_harn provider test: no provider configured");
@@ -851,6 +869,131 @@ fn provider_set(args: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("sim_harn provider set: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+/// Attach a Claude Pro/Max or ChatGPT Plus/Pro subscription: OAuth login,
+/// tokens to `auth.json`, then select the subscription preset unless
+/// `provider.json` holds an API key the switch would discard.
+fn login(args: &[String]) -> ExitCode {
+    let Some(subscription) = args.first().and_then(|id| Subscription::parse(id)) else {
+        eprintln!("sim_harn login: use `login anthropic` (Claude Pro/Max) or `login openai` (ChatGPT Plus/Pro)");
+        return ExitCode::from(USING_USAGE);
+    };
+    let device = args.iter().any(|arg| arg == "--device");
+    let tokens = match subscription {
+        Subscription::Claude => login_claude(),
+        Subscription::ChatGpt if device => login_chatgpt_device(),
+        Subscription::ChatGpt => login_chatgpt_browser(),
+    };
+    let tokens = match tokens {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            eprintln!("sim_harn login: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    if let Err(error) = harness_provider::subscription::store(subscription, &tokens) {
+        eprintln!("sim_harn login: saving tokens: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+    println!(
+        "logged in to {}{} · tokens in {}",
+        subscription.label(),
+        tokens
+            .email
+            .as_deref()
+            .map(|email| format!(" as {email}"))
+            .unwrap_or_default(),
+        harness_provider::subscription::auth_path().display()
+    );
+
+    let existing = harness_provider::load();
+    if let Some(existing) = &existing {
+        if Subscription::for_config(existing) == Some(subscription) {
+            println!("provider.json already uses this subscription");
+            return ExitCode::SUCCESS;
+        }
+        if !existing.api_key.trim().is_empty() {
+            println!(
+                "provider.json keeps its {} API key; switch with `sim_harn provider set --preset {}`",
+                if existing.preset.is_empty() { "current" } else { &existing.preset },
+                subscription.preset()
+            );
+            return ExitCode::SUCCESS;
+        }
+    }
+    let config = ProviderConfig::from_preset(subscription.preset())
+        .expect("every subscription has a preset");
+    match harness_provider::save(&config) {
+        Ok(()) => {
+            println!(
+                "provider.json now uses preset {} · model {}",
+                config.preset, config.model
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("sim_harn login: saving provider.json: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn login_claude() -> Result<harness_provider::Tokens, String> {
+    let login = ClaudeLogin::start()?;
+    println!("Open this URL, sign in with your Claude Pro/Max account, and authorize:\n");
+    println!("  {}\n", login.url);
+    print!("Paste the code shown after authorizing: ");
+    let _ = std::io::stdout().flush();
+    let mut pasted = String::new();
+    std::io::stdin()
+        .read_line(&mut pasted)
+        .map_err(|error| format!("reading the code: {error}"))?;
+    login.finish(&pasted, &harness_provider::Http)
+}
+
+fn login_chatgpt_browser() -> Result<harness_provider::Tokens, String> {
+    let login = ChatGptBrowserLogin::start()?;
+    println!("Open this URL in a browser on this machine and sign in to ChatGPT:\n");
+    println!("  {}\n", login.url);
+    println!("Waiting for the browser to return to localhost:1455 … (Ctrl-C to abort)");
+    login.finish()
+}
+
+fn login_chatgpt_device() -> Result<harness_provider::Tokens, String> {
+    let login = ChatGptDeviceLogin::start(&harness_provider::Http)?;
+    println!(
+        "On any device, open {} and enter the code:\n\n  {}\n",
+        login.verification_url, login.user_code
+    );
+    println!("Waiting for approval … (Ctrl-C to abort)");
+    login.finish(&harness_provider::Http)
+}
+
+fn logout(args: &[String]) -> ExitCode {
+    let Some(subscription) = args.first().and_then(|id| Subscription::parse(id)) else {
+        eprintln!("sim_harn logout: use `logout anthropic` or `logout openai`");
+        return ExitCode::from(USING_USAGE);
+    };
+    match harness_provider::subscription::remove(subscription) {
+        Ok(true) => {
+            println!("logged out of {}", subscription.label());
+            if harness_provider::load()
+                .is_some_and(|config| Subscription::for_config(&config) == Some(subscription))
+            {
+                println!("provider.json still selects it; choose another with `sim_harn provider set --preset <id>`");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(false) => {
+            println!("not logged in to {}", subscription.label());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("sim_harn logout: {error}");
             ExitCode::from(RUN_FAILED)
         }
     }

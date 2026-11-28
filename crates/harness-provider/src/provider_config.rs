@@ -2,10 +2,12 @@
 //! resolution order that lets an environment key stand in for a file.
 //!
 //! A key is never logged and never exposed through `ProviderView`: the view is
-//! what UIs and the daemon serialize.
+//! what UIs and the daemon serialize. Subscription logins keep their tokens in
+//! `auth.json` (see `subscription`); `provider.json` only selects them.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,19 @@ pub enum ProviderKind {
     Anthropic,
     #[serde(rename = "gemini")]
     Gemini,
+    /// The ChatGPT subscription's Codex Responses endpoint.
+    #[serde(rename = "openai-codex")]
+    OpenAiCodex,
+}
+
+/// How a request authenticates: a pasted API key, or the OAuth tokens of a
+/// Claude Pro/Max or ChatGPT Plus/Pro login.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuthMode {
+    #[default]
+    ApiKey,
+    Subscription,
 }
 
 fn default_max_tokens() -> u32 {
@@ -37,6 +52,8 @@ pub struct ProviderConfig {
     pub api_key: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default)]
+    pub auth: AuthMode,
 }
 
 /// Redacted so a stray `{config:?}` can never publish a key.
@@ -56,6 +73,7 @@ impl fmt::Debug for ProviderConfig {
                 },
             )
             .field("max_tokens", &self.max_tokens)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -66,6 +84,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => "openai",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
+            ProviderKind::OpenAiCodex => "chatgpt-subscription",
         };
         Self::from_preset(id).unwrap_or(Self {
             kind,
@@ -74,6 +93,7 @@ impl ProviderConfig {
             model: String::new(),
             api_key: String::new(),
             max_tokens: default_max_tokens(),
+            auth: AuthMode::ApiKey,
         })
     }
 
@@ -86,6 +106,7 @@ impl ProviderConfig {
             model: preset.model.to_string(),
             api_key: String::new(),
             max_tokens: default_max_tokens(),
+            auth: preset.auth,
         })
     }
 
@@ -98,6 +119,7 @@ impl ProviderConfig {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
             has_key: !self.api_key.trim().is_empty(),
+            auth: self.auth,
         }
     }
 
@@ -108,8 +130,25 @@ impl ProviderConfig {
         if self.model.trim().is_empty() {
             return Err("model must not be empty".into());
         }
-        if self.api_key.trim().is_empty() && !is_local(&self.base_url) {
-            return Err("an api key is required (local endpoints may omit it)".into());
+        match self.auth {
+            AuthMode::Subscription => {
+                if !matches!(
+                    self.kind,
+                    ProviderKind::Anthropic | ProviderKind::OpenAiCodex
+                ) {
+                    return Err(
+                        "subscription auth exists only for anthropic and openai-codex".into(),
+                    );
+                }
+            }
+            AuthMode::ApiKey => {
+                if self.kind == ProviderKind::OpenAiCodex {
+                    return Err("openai-codex needs a ChatGPT login, not an api key".into());
+                }
+                if self.api_key.trim().is_empty() && !is_local(&self.base_url) {
+                    return Err("an api key is required (local endpoints may omit it)".into());
+                }
+            }
         }
         Ok(())
     }
@@ -124,15 +163,20 @@ pub struct ProviderView {
     pub model: String,
     pub max_tokens: u32,
     pub has_key: bool,
+    pub auth: AuthMode,
 }
 
-pub fn config_path() -> PathBuf {
+/// `$XDG_CONFIG_HOME/sim_harn`: home of `provider.json` and `auth.json`.
+pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("sim_harn")
-        .join("provider.json")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("provider.json")
 }
 
 pub fn load() -> Option<ProviderConfig> {
@@ -143,19 +187,29 @@ pub fn load() -> Option<ProviderConfig> {
 }
 
 pub fn save(config: &ProviderConfig) -> std::io::Result<()> {
-    let path = config_path();
+    let encoded = serde_json::to_vec_pretty(config)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    write_private(&config_path(), &encoded)
+}
+
+/// Write a secret-bearing file that is mode 0600 from its first byte.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let encoded = serde_json::to_vec_pretty(config)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    std::fs::write(&path, encoded)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        // An older file keeps its mode through `open`; tighten it first.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
-    Ok(())
+    let mut file = options.open(path)?;
+    file.write_all(bytes)
 }
 
 pub fn is_local(base_url: &str) -> bool {
@@ -287,6 +341,34 @@ mod tests {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    #[test]
+    fn subscription_presets_validate_without_a_key_and_round_trip() {
+        for id in ["claude-subscription", "chatgpt-subscription"] {
+            let config = ProviderConfig::from_preset(id).expect("preset");
+            assert_eq!(config.auth, AuthMode::Subscription);
+            assert!(config.validate().is_ok(), "{id}");
+            let encoded = serde_json::to_string(&config).unwrap();
+            let decoded: ProviderConfig = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.auth, AuthMode::Subscription);
+            assert_eq!(decoded.kind, config.kind);
+        }
+
+        // A pre-subscription provider.json still means an api key.
+        let legacy: ProviderConfig = serde_json::from_str(
+            r#"{"kind":"anthropic","baseUrl":"https://api.anthropic.com","model":"m","apiKey":"k"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.auth, AuthMode::ApiKey);
+
+        let mut codex = ProviderConfig::from_preset("chatgpt-subscription").unwrap();
+        codex.auth = AuthMode::ApiKey;
+        codex.api_key = "sk-test".into();
+        assert!(codex.validate().is_err());
+        let mut gemini = ProviderConfig::from_preset("gemini").unwrap();
+        gemini.auth = AuthMode::Subscription;
+        assert!(gemini.validate().is_err());
     }
 
     #[test]

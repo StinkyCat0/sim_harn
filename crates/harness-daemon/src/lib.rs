@@ -91,9 +91,15 @@ struct ProviderState {
     provider: Option<ProviderView>,
     source: Option<String>,
     presets: Vec<harness_provider::Preset>,
+    /// Login state per subscription; tokens never leave `auth.json`.
+    subscriptions: Vec<harness_provider::SubscriptionStatus>,
 }
 
 fn provider_state() -> ProviderState {
+    let subscriptions = harness_provider::Subscription::ALL
+        .into_iter()
+        .map(harness_provider::subscription::status)
+        .collect();
     match resolve() {
         Some(resolved) => ProviderState {
             configured: true,
@@ -107,12 +113,14 @@ fn provider_state() -> ProviderState {
                 .to_string(),
             ),
             presets: presets(),
+            subscriptions,
         },
         None => ProviderState {
             configured: false,
             provider: None,
             source: None,
             presets: presets(),
+            subscriptions,
         },
     }
 }
