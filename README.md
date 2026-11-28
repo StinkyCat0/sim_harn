@@ -221,6 +221,8 @@ you> find why the schema test fails and fix it
 
 - Tools operate on the current repository: `read_file`, `edit_file`,
   `write_file`, `list_dir`, `search`, `shell`.
+- Unmistakable greetings like `hello world` are answered conversationally with
+  tools withheld; anything containing a work keyword keeps the full agent loop.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
 - Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/history`,

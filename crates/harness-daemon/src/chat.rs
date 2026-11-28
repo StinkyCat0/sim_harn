@@ -262,6 +262,16 @@ pub fn chat_once_with(
     ctx.guard.soft_guard = profile.soft_guard;
     ctx.cancel = options.cancel;
     ctx.on_step = options.on_step;
+    // A bare greeting should be answered, not turned into a repository sweep.
+    // Only suppress tools for an unmistakable one-liner; any code/work keyword
+    // keeps the normal agent loop.
+    if options.model && is_greeting(prompt) {
+        ctx.tools.clear();
+        ctx.config.system_prompt.push_str(
+            "\n\nConversational turn: answer the greeting directly. Do not inspect \
+             the repository, do not call tools, and do not invent work.",
+        );
+    }
 
     let manifest = RunManifest {
         v: 1,
@@ -295,8 +305,11 @@ pub fn chat_once_with(
             .closing("scripted chat turn complete"),
         ),
     };
-    let task_prompt = profile.task_prompt(prompt);
-    let report = run_loop(&task_prompt, &mut ctx, policy.as_mut());
+    // Chat is a conversation, not a benchmark task: the bundle's task template
+    // ("stop only after the verifier passes") makes greetings and questions
+    // turn into repository searches. The system prompt still carries the coding
+    // policy, tools, guard, and verification expectations.
+    let report = run_loop(prompt, &mut ctx, policy.as_mut());
 
     let snapshot_after = sandbox
         .snapshot(&format!("chat-{session_id}-after"))
@@ -345,6 +358,51 @@ pub fn chat_once_with(
         snapshot: stored_snapshot,
         files_changed,
     })
+}
+
+fn is_greeting(prompt: &str) -> bool {
+    let lower = prompt.trim().to_ascii_lowercase();
+    if lower.chars().count() > 80 {
+        return false;
+    }
+    let first = lower
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("");
+    if !matches!(
+        first,
+        "hi" | "hello" | "hey" | "yo" | "thanks" | "thank" | "good" | "morning" | "evening"
+    ) {
+        return false;
+    }
+    const WORK: &[&str] = &[
+        "fix",
+        "file",
+        "code",
+        "test",
+        "crate",
+        "repo",
+        "error",
+        "build",
+        "run",
+        "edit",
+        "read",
+        "write",
+        "search",
+        "shell",
+        "cargo",
+        "git",
+        "compile",
+        "debug",
+        "function",
+        "implement",
+        "change",
+        "review",
+        "document",
+        "refactor",
+        "bug",
+    ];
+    !WORK.iter().any(|word| lower.contains(word))
 }
 
 /// Session grants first, then one-shot grants, trimmed and deduplicated.
@@ -895,5 +953,15 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("custom-secret"), "{text}");
+    }
+
+    #[test]
+    fn greetings_skip_tools_but_work_requests_do_not() {
+        assert!(is_greeting("hello world"));
+        assert!(is_greeting("Hi"));
+        assert!(is_greeting("thanks!"));
+        assert!(!is_greeting("hello, fix the failing test"));
+        assert!(!is_greeting("hello world file"));
+        assert!(!is_greeting("what is in README.md?"));
     }
 }
