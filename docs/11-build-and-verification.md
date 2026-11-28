@@ -89,3 +89,27 @@ stays on for every other program. It does nothing if `bwrap` already works,
 and it refuses to overwrite or conflict with an existing `bwrap` profile.
 Do not disable the sysctl as a workaround: that turns off the restriction for
 every program on the machine.
+
+## Native desktop build
+
+`harness-desktop` is a GTK3 window written against the C ABI; it has no Rust
+GUI crate dependency and no HTTP hop. Build both shipped binaries:
+
+```bash
+# Ubuntu / Debian
+sudo apt install libgtk-3-dev bubblewrap
+# Fedora
+sudo dnf install gtk3-devel bubblewrap
+# Arch / CachyOS
+sudo pacman -S --needed gtk3 bubblewrap base-devel
+
+cargo build --release -p harness-cli -p harness-desktop
+./target/release/sim_harn desktop            # native window
+./target/release/sim_harn desktop --browser  # embedded web UI fallback
+```
+
+`./install.sh` installs both binaries, the icon, and a `.desktop` entry whose
+`Exec` is `sim_harn-desktop`. The native window needs an X11 or Wayland display;
+headless hosts should use `sim_harn serve` or the CLI. The web daemon requires
+`X-Sim-Harn-Token` on every POST; the UI fetches it from `/api/token`, and a
+curl example is in the README.
