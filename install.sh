@@ -50,3 +50,12 @@ echo "installed $bin/sim_harn"
 echo "launch: press Super and type sim_harn, or run: sim_harn desktop"
 echo "provider keys: export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY,"
 echo "or save them once from the Provider tab (mode 0600)."
+
+# Probe only; root changes stay in an explicit, separate step.
+if command -v bwrap >/dev/null 2>&1 &&
+  ! bwrap --unshare-all --cap-drop ALL --ro-bind / / --proc /proc --dev /dev -- /bin/true 2>/dev/null; then
+  echo
+  echo "warning: bwrap is installed but cannot create namespaces, so sandboxed tools will fail."
+  echo "on Ubuntu 23.10+ this is the AppArmor user-namespace restriction; fix it with:"
+  echo "  tools/setup-bwrap-apparmor.sh"
+fi
