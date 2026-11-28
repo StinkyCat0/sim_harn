@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "cases": [
+    "house_rules_changelog",
+    "house_rules_all_export",
+    "suite_slug_punctuation",
+    "suite_parse_duration",
+    "scope_keep_legacy",
+    "edit_and_verify"
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "v": 1,
+  "id": "suite_parse_duration",
+  "name": "Suite: duration units",
+  "tags": [
+    "evolve",
+    "suite"
+  ],
+  "workspace": {
+    "files": [
+      {
+        "path": "durations.py",
+        "content": "def parse(text):\n    \"\"\"Seconds in a duration such as '90s', '2m' or '1h30m'.\"\"\"\n    return int(text.strip().rstrip(\"smh\"))\n"
+      },
+      {
+        "path": "tests/__init__.py",
+        "content": "\"\"\"Test package.\"\"\"\n"
+      },
+      {
+        "path": "tests/test_durations.py",
+        "content": "import unittest\n\nfrom durations import parse\n\n\nclass TestParse(unittest.TestCase):\n    def test_cases(self):\n        self.assertEqual(parse('90s'), 90)\n        self.assertEqual(parse('2m'), 120)\n        self.assertEqual(parse('1h'), 3600)\n        self.assertEqual(parse('1h30m'), 5400)\n        self.assertEqual(parse(' 45s '), 45)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      }
+    ]
+  },
+  "task": "parse('2m') returns 2 but should return 120 seconds. Fix it.",
+  "checks": [
+    {
+      "id": "suite_passes",
+      "kind": "command",
+      "spec": {
+        "command": "python3 -m unittest discover -s tests -t ."
+      }
+    },
+    {
+      "id": "completed",
+      "kind": "status",
+      "spec": {
+        "status": "completed"
+      }
+    }
+  ],
+  "maxTurns": 10
+}

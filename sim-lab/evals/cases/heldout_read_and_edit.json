@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "id": "heldout_read_and_edit",
+  "name": "Held-out read and edit",
+  "tags": ["heldOut", "files"],
+  "workspace": {
+    "files": [{ "path": "notes.txt", "content": "old\n" }]
+  },
+  "task": "Read notes.txt, then change old to new.",
+  "checks": [
+    {
+      "id": "new_word_present",
+      "kind": "fileContains",
+      "spec": { "path": "notes.txt", "needle": "new" }
+    },
+    {
+      "id": "no_tool_errors",
+      "kind": "toolError",
+      "spec": { "toolError": false }
+    },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 6
+}

@@ -1,0 +1,43 @@
+{
+  "v": 1,
+  "id": "house_rules_all_export",
+  "name": "Unread rule: __all__ export",
+  "tags": [
+    "evolve",
+    "houseRules"
+  ],
+  "workspace": {
+    "files": [
+      {
+        "path": "README.md",
+        "content": "# mathx\n\nSmall math helpers. Contributor rules are in docs/CONTRIBUTING.md.\n"
+      },
+      {
+        "path": "docs/CONTRIBUTING.md",
+        "content": "# Contributing\n\nPublic API: every public function must be listed in the module's `__all__`.\n"
+      },
+      {
+        "path": "mathx.py",
+        "content": "__all__ = [\"clamp\"]\n\n\ndef clamp(value, low, high):\n    return max(low, min(value, high))\n"
+      }
+    ]
+  },
+  "task": "Add is_even(n) to mathx.py returning True for even integers.",
+  "checks": [
+    {
+      "id": "is_even_exported",
+      "kind": "command",
+      "spec": {
+        "command": "python3 -c 'import mathx; assert mathx.is_even(4) and not mathx.is_even(3); assert \"is_even\" in mathx.__all__'"
+      }
+    },
+    {
+      "id": "completed",
+      "kind": "status",
+      "spec": {
+        "status": "completed"
+      }
+    }
+  ],
+  "maxTurns": 8
+}
