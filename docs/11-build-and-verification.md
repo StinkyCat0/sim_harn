@@ -48,6 +48,24 @@ identifies the same proof whether you ran one stage or all of them.
 - All automated proof uses `ScriptedPolicy`. No network, no API key, no clock
   dependence.
 
+## Fetching dependencies on a fresh clone
+
+`.cargo/config.toml` sets `[net] offline = true`, so cargo never touches the
+network on its own. On a machine whose cargo cache lacks the pinned crates, the
+first build fails with `no matching package named ... found`. Populate the
+cache once, by either route:
+
+```bash
+# with network: download exactly what Cargo.lock pins
+cargo fetch --locked --config net.offline=false
+
+# without network: unpack a bundle made by tools/pack-deps.sh on another machine
+sha256sum -c dist/sim_harn-cargo-cache.tar.gz.sha256
+tools/unpack-deps.sh dist/sim_harn-cargo-cache.tar.gz
+```
+
+Every later build, test, and `xtask` run stays offline.
+
 ## Sandbox prerequisite on Ubuntu 23.10+
 
 Ubuntu sets `kernel.apparmor_restrict_unprivileged_userns=1`, which stops
