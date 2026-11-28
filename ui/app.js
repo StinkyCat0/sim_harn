@@ -1,10 +1,24 @@
 const $ = (selector) => document.querySelector(selector);
 const state = { presets: [], provider: null, run: null };
+let apiToken = null;
+
+async function daemonToken() {
+  if (apiToken) return apiToken;
+  const response = await fetch("/api/token");
+  if (!response.ok) throw new Error(`token: ${response.status}`);
+  const body = await response.json();
+  apiToken = body.token;
+  return apiToken;
+}
 
 async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.body) headers.set("content-type", "application/json");
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET") headers.set("x-sim-harn-token", await daemonToken());
   const response = await fetch(path, {
-    headers: options.body ? { "content-type": "application/json" } : undefined,
     ...options,
+    headers,
   });
   const text = await response.text();
   let body;

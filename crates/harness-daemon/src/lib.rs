@@ -2,14 +2,16 @@
 //! It owns no state that cannot be reconstructed from files the CLI writes.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use harness_loop::StepRecord;
@@ -57,12 +59,29 @@ struct Job {
 struct AppState {
     root: Arc<PathBuf>,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
+    token: Arc<String>,
+}
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 24];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos:032x}{:08x}", std::process::id())
 }
 
 pub fn router(root: PathBuf) -> Router {
     let state = AppState {
         root: Arc::new(root),
         jobs: Arc::new(Mutex::new(HashMap::new())),
+        token: Arc::new(new_token()),
     };
     Router::new()
         .route("/", get(index))
@@ -70,6 +89,7 @@ pub fn router(root: PathBuf) -> Router {
         .route("/style.css", get(style_css))
         .route("/icon.svg", get(icon))
         .route("/api/health", get(health))
+        .route("/api/token", get(api_token))
         .route("/api/provider", get(provider_get).post(provider_set))
         .route("/api/provider/test", post(provider_test))
         .route("/api/tools", get(tools))
@@ -89,7 +109,32 @@ pub fn router(root: PathBuf) -> Router {
         .route("/api/sim/{run}", get(sim))
         .route("/api/sandbox", get(sandbox))
         .route("/api/sandbox/exec", post(sandbox_exec))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_post_token,
+        ))
         .with_state(state)
+}
+
+async fn api_token(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "token": *state.token }))
+}
+
+async fn require_post_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request.method() == Method::POST && request.uri().path().starts_with("/api/") {
+        let supplied = request
+            .headers()
+            .get("x-sim-harn-token")
+            .and_then(|value| value.to_str().ok());
+        if supplied != Some(state.token.as_str()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 async fn index() -> impl IntoResponse {
@@ -754,6 +799,7 @@ mod tests {
         let state = AppState {
             root: Arc::new(root.clone()),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            token: Arc::new("test-token".into()),
         };
         let Json(started) = chat_job_start(
             State(state.clone()),
@@ -794,6 +840,7 @@ mod tests {
         let state = AppState {
             root: Arc::new(root),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            token: Arc::new("test-token".into()),
         };
         let error = chat_job_cancel(State(state), AxumPath("job-missing".into()))
             .await
