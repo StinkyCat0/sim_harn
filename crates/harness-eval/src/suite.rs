@@ -36,13 +36,56 @@ pub fn run_split_with_harness(
     harness: Option<&Path>,
     policies: &dyn CasePolicy,
 ) -> std::io::Result<EvalReport> {
-    let started = Instant::now();
     let ids = split::load(project_root, split)?;
+    run_cases(project_root, split, &ids, harness, policies, 0)
+}
+
+/// A real-model quality run excludes cases whose only purpose is to exercise a
+/// deliberately failing tool call (unknown tool, forced timeout, guard bait).
+/// Those remain in the scripted mechanics split. The five coding cases get a
+/// larger turn budget because a provider needs room to inspect and verify.
+pub fn run_model_split_with_harness(
+    project_root: &Path,
+    split: SplitName,
+    harness: Option<&Path>,
+    policies: &dyn CasePolicy,
+) -> std::io::Result<EvalReport> {
+    let ids = split::load(project_root, split)?;
+    let mut quality = Vec::new();
+    for id in ids {
+        let case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
+        let mechanism_only = case.checks.iter().any(|check| {
+            matches!(
+                check.kind,
+                harness_schema::CheckKind::GuardDenial
+                    | harness_schema::CheckKind::ApprovalsRequired
+            ) || (check.kind == harness_schema::CheckKind::ToolError
+                && check.spec.tool_error != Some(false))
+        });
+        if !mechanism_only {
+            quality.push(id);
+        }
+    }
+    run_cases(project_root, split, &quality, harness, policies, 12)
+}
+
+fn run_cases(
+    project_root: &Path,
+    split: SplitName,
+    ids: &[harness_schema::CaseId],
+    harness: Option<&Path>,
+    policies: &dyn CasePolicy,
+    turn_floor: u32,
+) -> std::io::Result<EvalReport> {
+    let started = Instant::now();
     let suite_run_id = new_run_id();
     let mut cases: Vec<CaseResult> = Vec::with_capacity(ids.len());
 
     for (index, id) in ids.iter().enumerate() {
-        let case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
+        let mut case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
+        if turn_floor > 0 {
+            case.max_turns = case.max_turns.max(turn_floor);
+        }
         let run_id = new_run_id();
         let policy = policies.for_case(&case);
         let outcome = case_runner::run_case_with_harness(

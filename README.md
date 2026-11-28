@@ -377,6 +377,14 @@ records the digest and the fate of every segment, not the text.
 The scripted suite is deterministic: no model, network, or clock dependence. It
 has eight evolve cases and two held-out cases, disjoint by construction.
 
+`sim_harn eval --policy model` is a **coding-quality smoke suite**, not a
+benchmark: it runs only cases whose checks are achievable by a competent model
+(edit+verify, read before write, list/read, search/edit) with a 12-turn floor.
+Cases that exist to force a guard denial, approval request, unknown-tool error,
+or timeout stay in the scripted mechanics suite; a safe model refusing to call
+an unknown or destructive tool should not be scored as a quality failure.
+The two suites answer different questions.
+
 Hidden check kinds:
 
 | Kind | Passes when |
@@ -599,7 +607,8 @@ xtask via crates/xtask   narrated stages
   `provider test` and chat are the manual provider checks.
 - A real provider was exercised on this host for chat and `improve` (model
   eval and proposer); no hosted benchmark was run, so the reported scores are
-  local-suite scores only.
+  local-suite scores only. The model-quality smoke suite is currently four
+  coding cases, not a claim of superiority over another harness.
 - Command approval grants match a token-boundary prefix and reject shell
   composition after the grant (`git push` does not approve `git push; rm`).
   A whole-tool grant such as `shell` is intentionally broader.

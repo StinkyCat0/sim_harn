@@ -652,7 +652,7 @@ fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(RUN_FAILED);
         };
         println!("model eval: this uses the provider and costs tokens");
-        harness_eval::run_split_with_harness(
+        harness_eval::run_model_split_with_harness(
             &root,
             split,
             Some(&root.join("harness").join("coding-default")),
