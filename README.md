@@ -61,29 +61,7 @@ banner is always the stage's position in the full table.
 
 ## One run
 
-```mermaid
-sequenceDiagram
-  participant CLI
-  participant Loop
-  participant Context
-  participant Guard
-  participant Tools
-  participant Trace
-  CLI->>Loop: prompt + RunContext
-  Loop->>Context: compile(event log, config)
-  Context-->>Loop: plan + prompt digest
-  Loop->>Guard: check(descriptor, arguments)
-  alt deny / require approval
-    Guard-->>Loop: verdict
-    Loop->>Trace: guard_verdict + error tool_result
-  else allow
-    Loop->>Tools: call(name, arguments, _meta.harness)
-    Tools-->>Loop: content + metadata
-    Loop->>Trace: tool_call, tool_result, verify_result
-  end
-  Loop->>Trace: context_compiled, model_request/reply, run_finished
-  Loop-->>CLI: RunReport
-```
+![One sim_harn run: CLI to loop, loop compiles context, checks the guard, calls tools, writes trace records, returns RunReport](docs/run-flow.svg)
 
 Every trace record is validated against `harness/trace-record.schema.json`
 before it is written. A trace that cannot satisfy the schema is not written.

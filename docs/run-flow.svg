@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img" aria-labelledby="title desc">
+  <title id="title">One sim_harn run</title>
+  <desc id="desc">CLI sends the prompt to the loop; the loop compiles context, checks the guard, calls tools, writes trace records, and returns a run report.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#57606a"/>
+    </marker>
+    <style>
+      .life { stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 4 6; }
+      .msg { stroke: #57606a; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+      .ret { stroke: #57606a; stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow); }
+      .part { fill: #0f766e; }
+      .part text { fill: #ffffff; font-size: 13px; font-weight: 600; }
+      .pill { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .label { fill: #24292f; font-size: 12px; }
+      .title { fill: #57606a; font-size: 17px; font-weight: 600; }
+      .note { fill: #57606a; font-size: 12px; }
+      .font { font-family: ui-sans-serif, -apple-system, "Segoe UI", sans-serif; }
+    </style>
+  </defs>
+  <g class="font">
+    <text x="24" y="28" class="title">One run: decide, guard, act, record</text>
+
+    <line class="life" x1="70" y1="78" x2="70" y2="476"/>
+    <line class="life" x1="230" y1="78" x2="230" y2="476"/>
+    <line class="life" x1="390" y1="78" x2="390" y2="476"/>
+    <line class="life" x1="550" y1="78" x2="550" y2="476"/>
+    <line class="life" x1="710" y1="78" x2="710" y2="476"/>
+    <line class="life" x1="870" y1="78" x2="870" y2="476"/>
+
+    <rect class="part" x="15" y="45" width="110" height="32" rx="7"/>
+    <text x="70" y="66" text-anchor="middle">CLI</text>
+    <rect class="part" x="175" y="45" width="110" height="32" rx="7"/>
+    <text x="230" y="66" text-anchor="middle">Loop</text>
+    <rect class="part" x="335" y="45" width="110" height="32" rx="7"/>
+    <text x="390" y="66" text-anchor="middle">Context</text>
+    <rect class="part" x="495" y="45" width="110" height="32" rx="7"/>
+    <text x="550" y="66" text-anchor="middle">Guard</text>
+    <rect class="part" x="655" y="45" width="110" height="32" rx="7"/>
+    <text x="710" y="66" text-anchor="middle">Tools</text>
+    <rect class="part" x="815" y="45" width="110" height="32" rx="7"/>
+    <text x="870" y="66" text-anchor="middle">Trace</text>
+
+    <line class="msg" x1="70" y1="110" x2="224" y2="110"/>
+    <rect class="pill" x="74" y="88" width="146" height="20" rx="5"/>
+    <text x="147" y="102" class="label" text-anchor="middle">prompt + RunContext</text>
+
+    <line class="msg" x1="230" y1="148" x2="384" y2="148"/>
+    <rect class="pill" x="244" y="126" width="126" height="20" rx="5"/>
+    <text x="307" y="140" class="label" text-anchor="middle">compile(log, config)</text>
+
+    <line class="ret" x1="390" y1="190" x2="236" y2="190"/>
+    <rect class="pill" x="267" y="168" width="92" height="20" rx="5"/>
+    <text x="313" y="182" class="label" text-anchor="middle">plan + digest</text>
+
+    <line class="msg" x1="230" y1="232" x2="544" y2="232"/>
+    <rect class="pill" x="304" y="210" width="168" height="20" rx="5"/>
+    <text x="388" y="224" class="label" text-anchor="middle">check(descriptor, args)</text>
+
+    <line class="ret" x1="550" y1="274" x2="236" y2="274"/>
+    <rect class="pill" x="358" y="252" width="60" height="20" rx="5"/>
+    <text x="388" y="266" class="label" text-anchor="middle">verdict</text>
+
+    <line class="msg" x1="230" y1="326" x2="704" y2="326"/>
+    <rect class="pill" x="371" y="304" width="194" height="20" rx="5"/>
+    <text x="468" y="318" class="label" text-anchor="middle">call(name, args, _meta.harness)</text>
+
+    <line class="ret" x1="710" y1="368" x2="236" y2="368"/>
+    <rect class="pill" x="383" y="346" width="174" height="20" rx="5"/>
+    <text x="470" y="360" class="label" text-anchor="middle">content + metadata</text>
+
+    <line class="msg" x1="230" y1="420" x2="864" y2="420"/>
+    <rect class="pill" x="417" y="398" width="158" height="20" rx="5"/>
+    <text x="496" y="412" class="label" text-anchor="middle">trace records (all steps)</text>
+
+    <line class="ret" x1="230" y1="466" x2="76" y2="466"/>
+    <rect class="pill" x="112" y="444" width="84" height="20" rx="5"/>
+    <text x="154" y="458" class="label" text-anchor="middle">RunReport</text>
+
+    <text x="24" y="490" class="note">deny or require-approval: one guard_verdict plus an error tool_result; the loop continues.</text>
+  </g>
+</svg>
