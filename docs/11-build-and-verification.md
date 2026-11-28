@@ -47,3 +47,27 @@ identifies the same proof whether you ran one stage or all of them.
   *skipped* when `bwrap` cannot create namespaces — never *passed*.
 - All automated proof uses `ScriptedPolicy`. No network, no API key, no clock
   dependence.
+
+## Sandbox prerequisite on Ubuntu 23.10+
+
+Ubuntu sets `kernel.apparmor_restrict_unprivileged_userns=1`, which stops
+`bwrap` from creating namespaces unless an AppArmor profile allows it. The
+symptom is `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`,
+and `cargo run -p xtask -- all` fails at `[5/7] units` with
+`scripted_evolve_split_scores_eight_of_eight` scoring 5 instead of 8.
+
+Fix it once per machine:
+
+```bash
+tools/setup-bwrap-apparmor.sh              # installs and loads the profile; sudo prompts
+tools/setup-bwrap-apparmor.sh --uninstall  # reverts it
+```
+
+The script installs AppArmor's upstream `bwrap-userns-restrict` profile,
+vendored at `tools/apparmor/` and pinned by SHA-256 to upstream commit
+`1979af77`. It allows user namespaces for `/usr/bin/bwrap` only and strips
+capabilities from everything `bwrap` launches, so the system-wide restriction
+stays on for every other program. It does nothing if `bwrap` already works,
+and it refuses to overwrite or conflict with an existing `bwrap` profile.
+Do not disable the sysctl as a workaround: that turns off the restriction for
+every program on the machine.
