@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 harness-daemon = { path = "../harness-daemon" }
+harness-loop = { path = "../harness-loop" }
 harness-provider = { path = "../harness-provider" }
 harness-schema = { path = "../harness-schema" }
 harness-tools = { path = "../harness-tools" }

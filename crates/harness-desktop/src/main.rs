@@ -8,10 +8,11 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 
-use harness_daemon::{chat_once, ChatOutcome};
+use harness_daemon::{chat_once_with, ChatOptions, ChatOutcome};
+use harness_loop::StepRecord;
 use harness_schema::{RunManifest, SimRecord};
 
 // GTK/GLib enums and constants used by the calls below.
@@ -20,6 +21,7 @@ const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
 const GTK_WRAP_WORD_CHAR: c_int = 3;
 const G_SOURCE_REMOVE: c_int = 0;
+const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
 
 #[link(name = "gtk-3")]
 #[allow(dead_code)]
@@ -47,6 +49,7 @@ extern "C" {
     );
     fn gtk_button_new_with_label(label: *const c_char) -> *mut c_void;
     fn gtk_label_new(label: *const c_char) -> *mut c_void;
+    fn gtk_label_set_text(label: *mut c_void, text: *const c_char);
     fn gtk_entry_new() -> *mut c_void;
     fn gtk_entry_get_text(entry: *mut c_void) -> *const c_char;
     fn gtk_entry_set_text(entry: *mut c_void, text: *const c_char);
@@ -66,6 +69,29 @@ extern "C" {
     ) -> *mut c_char;
     fn gtk_widget_show_all(widget: *mut c_void);
     fn gtk_widget_set_sensitive(widget: *mut c_void, sensitive: c_int);
+    fn gtk_widget_set_name(widget: *mut c_void, name: *const c_char);
+    fn gtk_widget_set_margin_start(widget: *mut c_void, margin: c_int);
+    fn gtk_widget_set_margin_end(widget: *mut c_void, margin: c_int);
+    fn gtk_widget_set_margin_top(widget: *mut c_void, margin: c_int);
+    fn gtk_widget_set_margin_bottom(widget: *mut c_void, margin: c_int);
+    fn gtk_css_provider_new() -> *mut c_void;
+    fn gtk_css_provider_load_from_data(
+        provider: *mut c_void,
+        data: *const c_char,
+        length: isize,
+        error: *mut *mut c_void,
+    ) -> c_int;
+    fn gtk_style_context_add_provider_for_screen(
+        screen: *mut c_void,
+        provider: *mut c_void,
+        priority: c_uint,
+    );
+}
+
+#[link(name = "gdk-3")]
+#[allow(dead_code)]
+extern "C" {
+    fn gdk_screen_get_default() -> *mut c_void;
 }
 
 #[link(name = "gobject-2.0")]
@@ -100,6 +126,9 @@ struct App {
     chat_history: *mut c_void,
     chat_entry: *mut c_void,
     chat_send: *mut c_void,
+    chat_stop: *mut c_void,
+    chat_status: *mut c_void,
+    chat_cancel: Arc<AtomicBool>,
     chat_log: String,
     chat_busy: bool,
     session: Option<String>,
@@ -117,6 +146,7 @@ static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 enum Update {
     /// The worker stores the turn here; the GTK-thread idle callback takes it.
     Chat(Arc<Mutex<Option<Result<ChatDone, String>>>>),
+    Progress(String),
     Runs(Result<String, String>),
     Sim(Result<String, String>),
     Provider(Result<String, String>),
@@ -143,6 +173,9 @@ impl App {
             chat_history: std::ptr::null_mut(),
             chat_entry: std::ptr::null_mut(),
             chat_send: std::ptr::null_mut(),
+            chat_stop: std::ptr::null_mut(),
+            chat_status: std::ptr::null_mut(),
+            chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_log,
             chat_busy: false,
             session: None,
@@ -255,6 +288,12 @@ unsafe fn app_mut(data: *mut c_void) -> &'static mut App {
     }
 }
 
+unsafe fn set_chat_status(app: &App, text: &str) {
+    if !app.chat_status.is_null() {
+        gtk_label_set_text(app.chat_status, cstring(text).as_ptr());
+    }
+}
+
 unsafe extern "C" fn on_destroy(_window: *mut c_void, _data: *mut c_void) {
     gtk_main_quit();
 }
@@ -269,16 +308,39 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.chat_busy = true;
+    app.chat_cancel.store(false, Ordering::SeqCst);
     gtk_widget_set_sensitive(app.chat_send, 0);
+    gtk_widget_set_sensitive(app.chat_stop, 1);
     set_entry_text(app.chat_entry, "");
+    set_chat_status(app, "thinking…");
     app.chat_append(&format!("You: {prompt}\n\n"));
 
     let root = app.root.clone();
     let session = app.session.clone();
+    let cancel = Arc::clone(&app.chat_cancel);
     let result_slot: Arc<Mutex<Option<Result<ChatDone, String>>>> = Arc::new(Mutex::new(None));
     let worker_slot = Arc::clone(&result_slot);
     std::thread::spawn(move || {
-        let result = chat_once(&root, &prompt, session.as_deref(), None, true)
+        let progress = Arc::new(|step: &StepRecord| {
+            let text = format!(
+                "turn {} · {} {}",
+                step.turn,
+                step.kind,
+                if step.label.is_empty() {
+                    "working…"
+                } else {
+                    step.label.as_str()
+                }
+            );
+            schedule(Update::Progress(text));
+        });
+        let options = ChatOptions {
+            model: true,
+            approved: Vec::new(),
+            cancel: Some(cancel),
+            on_step: Some(progress),
+        };
+        let result = chat_once_with(&root, &prompt, session.as_deref(), None, options)
             .map(chat_done)
             .map_err(|error| error.to_string());
         if let Ok(mut slot) = worker_slot.lock() {
@@ -286,6 +348,15 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
         }
         schedule(Update::Chat(worker_slot));
     });
+}
+
+unsafe extern "C" fn on_chat_stop(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    if !app.chat_busy {
+        return;
+    }
+    app.chat_cancel.store(true, Ordering::SeqCst);
+    set_chat_status(app, "stopping after the current tool call…");
 }
 
 unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
@@ -296,6 +367,7 @@ unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
     app.session = None;
     app.chat_log = chat_intro(&app.root);
     set_buffer_text(app.chat_history, &app.chat_log);
+    set_chat_status(app, "new session");
 }
 
 unsafe extern "C" fn on_runs_refresh(_button: *mut c_void, data: *mut c_void) {
@@ -363,6 +435,7 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
             let result = slot.lock().ok().and_then(|mut guard| guard.take());
             app.chat_busy = false;
             gtk_widget_set_sensitive(app.chat_send, 1);
+            gtk_widget_set_sensitive(app.chat_stop, 0);
             match result {
                 Some(Ok(done)) => {
                     app.session = Some(done.session_id.clone());
@@ -373,11 +446,25 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                         done.status, reason, done.turns, done.tool_calls, done.steps,
                         done.duration_ms, done.run_id, done.session_id
                     ));
+                    set_chat_status(
+                        app,
+                        &format!(
+                            "{} · {} turn(s) · {} tool(s) · {} ms",
+                            done.status, done.turns, done.tool_calls, done.duration_ms
+                        ),
+                    );
                 }
-                Some(Err(message)) => app.chat_append(&format!("error: {message}\n\n")),
-                None => app.chat_append("error: chat worker lost its result\n\n"),
+                Some(Err(message)) => {
+                    app.chat_append(&format!("error: {message}\n\n"));
+                    set_chat_status(app, &format!("error: {message}"));
+                }
+                None => {
+                    app.chat_append("error: chat worker lost its result\n\n");
+                    set_chat_status(app, "error: chat worker lost its result");
+                }
             }
         }
+        Update::Progress(text) => set_chat_status(app, &text),
         Update::Runs(result) => match result {
             Ok(text) => {
                 app.runs_text = text;
@@ -637,10 +724,53 @@ fn one_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+unsafe fn style_widget(widget: *mut c_void, name: &str) {
+    gtk_widget_set_name(widget, cstring(name).as_ptr());
+}
+
+unsafe fn margins(widget: *mut c_void, margin: c_int) {
+    gtk_widget_set_margin_start(widget, margin);
+    gtk_widget_set_margin_end(widget, margin);
+    gtk_widget_set_margin_top(widget, margin);
+    gtk_widget_set_margin_bottom(widget, margin);
+}
+
+unsafe fn install_css() {
+    let css = r#"
+window { background-color: #0b1220; color: #e5e7eb; }
+notebook { background-color: #0b1220; }
+notebook header { background-color: #0f172a; border-bottom: 1px solid #1e293b; }
+notebook tab { padding: 9px 18px; color: #94a3b8; font-weight: 600; }
+notebook tab:checked { color: #5eead4; box-shadow: inset 0 -2px 0 #14b8a6; }
+button { padding: 7px 14px; border-radius: 8px; border: 1px solid #334155; background-image: none; background-color: #1e293b; color: #e2e8f0; }
+button:hover { background-color: #334155; }
+button:disabled { color: #475569; background-color: #0f172a; }
+entry { background-color: #0b1220; color: #e2e8f0; border: 1px solid #1e293b; border-radius: 8px; padding: 7px; }
+textview text { background-color: #0b1220; color: #e2e8f0; }
+label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
+label#subtitle { color: #64748b; font-size: 12px; }
+label#status { color: #94a3b8; font-family: monospace; font-size: 12px; }
+box#brand { padding: 14px 18px 10px 18px; background-color: #0f172a; }
+"#;
+    let provider = gtk_css_provider_new();
+    if provider.is_null() {
+        return;
+    }
+    gtk_css_provider_load_from_data(provider, cstring(css).as_ptr(), -1, std::ptr::null_mut());
+    let screen = gdk_screen_get_default();
+    if !screen.is_null() {
+        gtk_style_context_add_provider_for_screen(
+            screen,
+            provider,
+            GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(window, cstring("sim_harn").as_ptr());
-    gtk_window_set_default_size(window, 1100, 760);
+    gtk_window_set_title(window, cstring("sim_harn — native harness").as_ptr());
+    gtk_window_set_default_size(window, 1180, 820);
     connect(
         window,
         "destroy",
@@ -648,27 +778,47 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
         std::ptr::null_mut(),
     );
 
+    let shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    let brand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    style_widget(brand, "brand");
+    let title = gtk_label_new(cstring("sim_harn").as_ptr());
+    style_widget(title, "title");
+    let subtitle = gtk_label_new(cstring("native coding harness · loop · tools · trace").as_ptr());
+    style_widget(subtitle, "subtitle");
+    gtk_box_pack_start(brand, title, 0, 0, 0);
+    gtk_box_pack_start(brand, subtitle, 0, 0, 0);
+    gtk_box_pack_start(shell, brand, 0, 0, 0);
+
     let notebook = gtk_notebook_new();
-    gtk_container_add(window, notebook);
+    gtk_box_pack_start(shell, notebook, 1, 1, 0);
+    gtk_container_add(window, shell);
 
     // Chat ---------------------------------------------------------------
-    let chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    let chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(chat_page, 16);
     let (chat_scroll, chat_buffer) = text_area(&app.chat_log);
     gtk_box_pack_start(chat_page, chat_scroll, 1, 1, 0);
 
-    let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let chat_entry = gtk_entry_new();
     let chat_new = gtk_button_new_with_label(cstring("New").as_ptr());
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
+    let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
+    gtk_widget_set_sensitive(chat_stop, 0);
     gtk_box_pack_start(chat_row, chat_entry, 1, 1, 0);
     gtk_box_pack_start(chat_row, chat_new, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_send, 0, 0, 0);
+    gtk_box_pack_start(chat_row, chat_stop, 0, 0, 0);
     gtk_box_pack_start(chat_page, chat_row, 0, 0, 0);
+    let chat_status = gtk_label_new(cstring("ready").as_ptr());
+    style_widget(chat_status, "status");
+    gtk_box_pack_start(chat_page, chat_status, 0, 0, 0);
     gtk_notebook_append_page(notebook, chat_page, tab_label("Chat"));
 
     // Runs ---------------------------------------------------------------
-    let runs_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    let runs_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    let runs_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(runs_page, 16);
+    let runs_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let runs_refresh = gtk_button_new_with_label(cstring("Refresh").as_ptr());
     gtk_box_pack_start(runs_row, runs_refresh, 0, 0, 0);
     gtk_box_pack_start(runs_page, runs_row, 0, 0, 0);
@@ -678,8 +828,9 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_notebook_append_page(notebook, runs_page, tab_label("Runs"));
 
     // SIM ----------------------------------------------------------------
-    let sim_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    let sim_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    let sim_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(sim_page, 16);
+    let sim_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let sim_entry = gtk_entry_new();
     let sim_load = gtk_button_new_with_label(cstring("Load").as_ptr());
     gtk_box_pack_start(sim_row, sim_entry, 1, 1, 0);
@@ -693,8 +844,9 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_notebook_append_page(notebook, sim_page, tab_label("SIM"));
 
     // Provider -----------------------------------------------------------
-    let provider_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    let provider_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    let provider_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(provider_page, 16);
+    let provider_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let provider_test = gtk_button_new_with_label(cstring("Test").as_ptr());
     gtk_box_pack_start(provider_row, provider_test, 0, 0, 0);
     gtk_box_pack_start(provider_page, provider_row, 0, 0, 0);
@@ -708,12 +860,15 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.chat_history = chat_buffer;
     app.chat_entry = chat_entry;
     app.chat_send = chat_send;
+    app.chat_stop = chat_stop;
+    app.chat_status = chat_status;
     app.runs_buffer = runs_buffer;
     app.sim_entry = sim_entry;
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
 
     connect(chat_send, "clicked", on_chat_send as *const (), data);
+    connect(chat_stop, "clicked", on_chat_stop as *const (), data);
     connect(chat_new, "clicked", on_chat_new as *const (), data);
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
     connect(sim_load, "clicked", on_sim_load as *const (), data);
@@ -740,6 +895,7 @@ fn main() {
         let app = Box::new(App::new(project_root()));
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
+        install_css();
         build_ui(&mut *app_ptr, app_ptr as *mut c_void);
         gtk_main();
         // The GTK loop has ended; idle callbacks and worker threads die with
