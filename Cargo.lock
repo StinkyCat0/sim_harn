@@ -317,6 +317,7 @@ name = "harness-desktop"
 version = "0.1.0"
 dependencies = [
  "harness-daemon",
+ "harness-loop",
  "harness-provider",
  "harness-schema",
  "harness-sim",
