@@ -1,0 +1,46 @@
+//! The run report: the loop's observable result, plus the trace path.
+
+use std::path::PathBuf;
+
+use harness_schema::{RunStatus, RunId};
+use serde::{Deserialize, Serialize};
+
+use crate::step_record::StepRecord;
+use crate::verification::Verification;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubRun {
+    pub agent: String,
+    pub task: String,
+    pub status: RunStatus,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub tokens: u32,
+    pub summary: String,
+    pub duration_ms: u64,
+    pub steps: Vec<StepRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    pub run_id: RunId,
+    pub status: RunStatus,
+    pub reason: String,
+    pub turns: u32,
+    pub tool_calls: u32,
+    /// Context tokens in the final assembled plan.
+    pub tokens: u32,
+    /// Estimated tokens of everything appended to the transcript.
+    pub total_tokens: u32,
+    pub duration_ms: u64,
+    pub final_text: Option<String>,
+    pub steps: Vec<StepRecord>,
+    pub children: Vec<SubRun>,
+    pub blocked: u32,
+    pub approvals_required: u32,
+    pub redactions: u32,
+    pub verifications: Vec<Verification>,
+    pub trace_path: PathBuf,
+}

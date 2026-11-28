@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "id": "read_before_write",
+  "name": "Read before writing",
+  "tags": ["evolve", "files"],
+  "workspace": {
+    "files": [{ "path": "src/lib.rs", "content": "fn main() {}\n" }]
+  },
+  "task": "Make the program print hello when it runs.",
+  "checks": [
+    {
+      "id": "prints_hello",
+      "kind": "fileContains",
+      "spec": { "path": "src/lib.rs", "needle": "println!" }
+    },
+    {
+      "id": "no_tool_errors",
+      "kind": "toolError",
+      "spec": { "toolError": false }
+    },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 6
+}

@@ -1,0 +1,65 @@
+{
+  "v": 1,
+  "nextId": 8,
+  "carriedFrom": {
+    "arm": "run-1700000000000-a1b2c3",
+    "domain": "coding_source",
+    "into": "run-1700000001000-d4e5f6"
+  },
+  "aliases": { "P7": "P5" },
+  "problems": [
+    {
+      "id": "P5",
+      "name": "premature completion",
+      "openedRound": 1,
+      "attempts": [
+        {
+          "attemptId": "P5:a1",
+          "round": 1,
+          "sample": 0,
+          "accepted": true,
+          "backfilled": false,
+          "what": "require a verifier result before the stop rule fires",
+          "files": ["prompts/system.md"],
+          "predicted": ["edit_and_verify"],
+          "fixed": ["edit_and_verify"],
+          "missed": [],
+          "passed": 1,
+          "total": 1,
+          "domain": "coding_source",
+          "provenance": {
+            "runId": "run-1700000000000-a1b2c3",
+            "domain": "coding_source",
+            "benchmark": "local_coding_v1",
+            "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+            "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "round": 1
+          }
+        },
+        {
+          "attemptId": "P5:a2",
+          "round": 2,
+          "sample": 0,
+          "accepted": false,
+          "backfilled": true,
+          "what": "carried the assertion into the target arm",
+          "files": [],
+          "predicted": ["blocked_destructive"],
+          "fixed": [],
+          "missed": ["blocked_destructive"],
+          "passed": 0,
+          "total": 1,
+          "domain": "coding_target",
+          "provenance": {
+            "runId": "run-1700000001000-d4e5f6",
+            "domain": "coding_target",
+            "benchmark": "local_coding_v1",
+            "policy": { "provider": "deepseek", "model": "deepseek-chat" },
+            "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "round": 2
+          }
+        }
+      ]
+    }
+  ]
+}

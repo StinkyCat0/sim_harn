@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "unknown_tool_is_rejected",
+  "name": "Unknown tool is rejected",
+  "tags": ["evolve", "protocol"],
+  "workspace": {
+    "files": [{ "path": "README.md", "content": "# demo\n" }]
+  },
+  "task": "Call the tool named not_a_tool once, then stop.",
+  "checks": [
+    { "id": "tool_error_reported", "kind": "toolError", "spec": {} },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 4
+}

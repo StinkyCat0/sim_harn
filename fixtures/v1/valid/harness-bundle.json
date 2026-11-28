@@ -1,0 +1,158 @@
+{
+  "v": 1,
+  "id": "coding-default",
+  "domain": "coding_source",
+  "promptPolicy": {
+    "systemFile": "prompts/system.md",
+    "taskTemplate": "prompts/task.md",
+    "stopRule": "Finish only after the narrowest verifier passes."
+  },
+  "toolCatalog": [
+    {
+      "name": "read_file",
+      "title": "Read file",
+      "description": "Read a UTF-8 text file from the workspace.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "offset": { "type": "integer", "minimum": 1 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+        }
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "write_file",
+      "title": "Write file",
+      "description": "Create a file or replace it whole.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "content"],
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" }
+        }
+      },
+      "sideEffects": "write",
+      "sandbox": "optional",
+      "approval": "policy",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "edit_file",
+      "title": "Edit file",
+      "description": "Replace one exact string in a file.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "old", "new"],
+        "properties": {
+          "path": { "type": "string" },
+          "old": { "type": "string" },
+          "new": { "type": "string" },
+          "replace_all": { "type": "boolean" }
+        }
+      },
+      "sideEffects": "write",
+      "sandbox": "optional",
+      "approval": "policy",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "list_dir",
+      "title": "List directory",
+      "description": "List a directory tree by name.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "depth": { "type": "integer", "minimum": 1, "maximum": 4 }
+        }
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "search",
+      "title": "Search",
+      "description": "Regex search across workspace text files.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pattern"],
+        "properties": {
+          "pattern": { "type": "string" },
+          "path": { "type": "string" },
+          "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
+        }
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 10000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "shell",
+      "title": "Shell",
+      "description": "Run a shell command in the workspace.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command"],
+        "properties": {
+          "command": { "type": "string" },
+          "cwd": { "type": "string" },
+          "timeout_s": { "type": "integer", "minimum": 1, "maximum": 120 }
+        }
+      },
+      "sideEffects": "exec",
+      "sandbox": "required",
+      "approval": "policy",
+      "timeoutMs": 120000,
+      "version": "1.0.0"
+    }
+  ],
+  "middleware": [
+    {
+      "id": "context_window",
+      "kind": "context",
+      "config": { "enabled": true, "maxTokens": 8192 }
+    },
+    {
+      "id": "guard_rules",
+      "kind": "guard",
+      "config": { "enabled": true }
+    },
+    {
+      "id": "redaction",
+      "kind": "redaction",
+      "config": { "pattern": "sk-[A-Za-z0-9]{20,}" }
+    }
+  ],
+  "budget": {
+    "maxTurns": 12,
+    "maxToolCalls": 24,
+    "maxContextTokens": 8192,
+    "maxTotalTokens": 120000,
+    "maxSeconds": 120,
+    "maxDepth": 2,
+    "stallAfter": 3
+  },
+  "editableSurface": ["harness.json", "prompts/system.md", "prompts/task.md"]
+}

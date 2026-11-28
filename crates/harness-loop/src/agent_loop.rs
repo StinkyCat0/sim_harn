@@ -1,0 +1,694 @@
+//! The loop: observe -> decide -> act -> feed back. Every step writes exactly
+//! one schema-validated trace record; budget and stall are terminal, a guard
+//! denial is a recorded error result that the model may recover from.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use harness_context::{compile_at, next_compaction, token_estimate::count, PlanHead};
+use harness_core::{Clock, Config, Event, LoggedEvent, Seq};
+use harness_guard::{redact, ApprovalLedger, Decision, GuardRules};
+use harness_protocol::{Approval, HarnessMeta, ToolProvider};
+use harness_sandbox::Sandbox;
+use harness_schema::{
+    Budget, BudgetLimit, GuardVerdictKind, PolicyRef, RunId, RunStatus, StepId, ToolDescriptor,
+    TraceRecord,
+};
+
+use crate::guard_interception::{intercept, Interception};
+use crate::policy::{Policy, PolicyAction, PolicyView};
+use crate::run_report::RunReport;
+use crate::stall_detector::StallDetector;
+use crate::step_kind::StepKind;
+use crate::step_record::StepRecord;
+use crate::tool_dispatch;
+use crate::trace_writer::TraceWriter;
+use crate::turn_budget;
+use crate::verification::{self, Verification};
+
+pub struct RunContext {
+    pub run_id: RunId,
+    pub domain: String,
+    pub benchmark: String,
+    pub policy_label: PolicyRef,
+    pub config: Config,
+    pub budget: Budget,
+    pub workspace: std::path::PathBuf,
+    pub tools: Vec<ToolDescriptor>,
+    pub guard: GuardRules,
+    pub verifiers: Vec<String>,
+    pub clock: Arc<dyn Clock>,
+    pub trace: TraceWriter,
+    pub approvals: Option<ApprovalLedger>,
+    pub dispatcher: Box<dyn ToolProvider>,
+    pub sandbox: Arc<Sandbox>,
+    pub depth: u32,
+}
+
+impl RunContext {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        run_id: RunId,
+        workspace: std::path::PathBuf,
+        dispatcher: Box<dyn ToolProvider>,
+        sandbox: Arc<Sandbox>,
+        clock: Arc<dyn Clock>,
+        run_dir: &Path,
+        policy_label: PolicyRef,
+    ) -> std::io::Result<Self> {
+        let tools = dispatcher.list_tools();
+        let trace = TraceWriter::create(run_dir, &run_id)?;
+        Ok(Self {
+            run_id,
+            domain: "coding_source".into(),
+            benchmark: "local_coding_v1".into(),
+            policy_label,
+            config: Config::default(),
+            budget: Budget::default(),
+            workspace,
+            tools,
+            guard: GuardRules::default(),
+            verifiers: Vec::new(),
+            clock,
+            trace,
+            approvals: None,
+            dispatcher,
+            sandbox,
+            depth: 0,
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> RunReport {
+    let started = Instant::now();
+    let mut events: Vec<LoggedEvent> = Vec::new();
+    let mut next_seq: Seq = 1;
+    let mut step: u32 = 0;
+    let mut turn: u32 = 0;
+    let mut records: Vec<StepRecord> = Vec::new();
+    let mut total_tokens: u32 = 0;
+    let mut tool_calls: u32 = 0;
+    let mut blocked: u32 = 0;
+    let mut approvals_required: u32 = 0;
+    let mut redactions: u32 = 0;
+    let mut verifications: Vec<Verification> = Vec::new();
+    let mut stall = StallDetector::default();
+    let mut final_text: Option<String> = None;
+    let mut stop: Option<(RunStatus, String)> = None;
+    let mut last_used: u32 = 0;
+
+    push_event(&mut events, &mut next_seq, Event::User { text: prompt.into() });
+
+    let started_record = TraceRecord::RunStarted {
+        v: 1,
+        ts: ctx.clock.now_ms(),
+        run_id: ctx.run_id.clone(),
+        turn: 0,
+        step,
+        task: prompt.to_string(),
+        domain: ctx.domain.clone(),
+        benchmark: ctx.benchmark.clone(),
+        policy: ctx.policy_label.clone(),
+        budget: ctx.budget.clone(),
+    };
+    if let Err(error) = write_trace(ctx, started_record, &mut step) {
+        return report_without_trace(ctx, prompt, started, RunStatus::Error, format!("trace: {error}"));
+    }
+
+    loop {
+        if let Some((limit, reason)) = turn_budget::exhausted(
+            &ctx.budget,
+            turn,
+            tool_calls,
+            total_tokens,
+            started.elapsed(),
+        ) {
+            emit_budget_exhausted(ctx, &mut step, turn, &limit, &reason);
+            stop = Some((status_for_limit(limit), reason));
+            break;
+        }
+
+        turn += 1;
+        let head = PlanHead {
+            run_id: ctx.run_id.clone(),
+            turn,
+        };
+        let mut plan = compile_at(&events, &ctx.config, &head);
+        for _ in 0..8 {
+            if plan.used_tokens <= plan.effective_tokens {
+                break;
+            }
+            let Some(event) = next_compaction(&events, &ctx.config) else {
+                break;
+            };
+            push_event(&mut events, &mut next_seq, event);
+            plan = compile_at(&events, &ctx.config, &head);
+        }
+        last_used = plan.used_tokens;
+
+        if let Some((limit, reason)) =
+            turn_budget::context_exhausted(plan.used_tokens, plan.effective_tokens)
+        {
+            emit_budget_exhausted(ctx, &mut step, turn, &limit, &reason);
+            stop = Some((status_for_limit(limit), reason));
+            break;
+        }
+
+        let (redacted, redacted_count) = redact(&plan.prompt);
+        redactions += redacted_count as u32;
+
+        let record = TraceRecord::ContextCompiled {
+            v: 1,
+            ts: ctx.clock.now_ms(),
+            run_id: ctx.run_id.clone(),
+            turn,
+            step,
+            prompt_digest: plan.prompt_digest.clone(),
+            used_tokens: plan.used_tokens,
+            effective_tokens: plan.effective_tokens,
+        };
+        if let Err(error) = write_trace(ctx, record, &mut step) {
+            stop = Some((RunStatus::Error, format!("trace: {error}")));
+            break;
+        }
+
+        let record = TraceRecord::ModelRequest {
+            v: 1,
+            ts: ctx.clock.now_ms(),
+            run_id: ctx.run_id.clone(),
+            turn,
+            step,
+            provider: ctx.policy_label.provider.clone(),
+            model: ctx.policy_label.model.clone(),
+            prompt_digest: plan.prompt_digest.clone(),
+        };
+        if let Err(error) = write_trace(ctx, record, &mut step) {
+            stop = Some((RunStatus::Error, format!("trace: {error}")));
+            break;
+        }
+
+        let view = PolicyView {
+            prompt: &redacted,
+            turn,
+            remaining_tokens: plan.effective_tokens.saturating_sub(plan.used_tokens),
+            history: &records,
+            tools: &ctx.tools,
+        };
+        let action = policy.next(&view);
+
+        match action {
+            PolicyAction::Reply { text } => {
+                let tokens = count(&text);
+                total_tokens = total_tokens.saturating_add(tokens);
+                push_event(
+                    &mut events,
+                    &mut next_seq,
+                    Event::Assistant { text: text.clone() },
+                );
+                let reply_step = step;
+                let record = TraceRecord::ModelReply {
+                    v: 1,
+                    ts: ctx.clock.now_ms(),
+                    run_id: ctx.run_id.clone(),
+                    turn,
+                    step: reply_step,
+                    text: text.clone(),
+                    tokens_in: plan.used_tokens,
+                    tokens_out: tokens,
+                    tool_calls: Vec::new(),
+                };
+                if let Err(error) = write_trace(ctx, record, &mut step) {
+                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                    break;
+                }
+                records.push(StepRecord {
+                    turn,
+                    step: reply_step,
+                    kind: StepKind::Assistant.as_str().into(),
+                    label: "assistant".into(),
+                    detail: cap(&text, 4000),
+                    ok: true,
+                    tokens,
+                    duration_ms: 0,
+                });
+            }
+            PolicyAction::Call { tool, arguments } => {
+                let call_step = step;
+                if let Some(repeats) =
+                    stall.observe(&tool, &arguments, ctx.budget.stall_after)
+                {
+                    let reason =
+                        format!("`{tool}` repeated {repeats} times with identical arguments");
+                    let record = TraceRecord::LoopStalled {
+                        v: 1,
+                        ts: ctx.clock.now_ms(),
+                        run_id: ctx.run_id.clone(),
+                        turn,
+                        step: call_step,
+                        reason: reason.clone(),
+                        repeats,
+                    };
+                    let _ = write_trace(ctx, record, &mut step);
+                    stop = Some((RunStatus::Stall, reason));
+                    break;
+                }
+                if tool_calls >= ctx.budget.max_tool_calls {
+                    let limit = BudgetLimit::ToolCalls;
+                    let reason =
+                        format!("tool-call ceiling {} reached", ctx.budget.max_tool_calls);
+                    emit_budget_exhausted(ctx, &mut step, turn, &limit, &reason);
+                    stop = Some((status_for_limit(limit), reason));
+                    break;
+                }
+
+                let record = TraceRecord::ToolCall {
+                    v: 1,
+                    ts: ctx.clock.now_ms(),
+                    run_id: ctx.run_id.clone(),
+                    turn,
+                    step: call_step,
+                    name: tool.clone(),
+                    arguments: arguments.clone(),
+                };
+                if let Err(error) = write_trace(ctx, record, &mut step) {
+                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                    break;
+                }
+
+                let step_id = StepId::parse(&format!(
+                    "{}:t{}:s{}",
+                    ctx.run_id, turn, call_step
+                ))
+                .expect("step id is well formed");
+                let input =
+                    serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
+                push_event(
+                    &mut events,
+                    &mut next_seq,
+                    Event::ToolCall {
+                        name: tool.clone(),
+                        input: input.clone(),
+                    },
+                );
+                total_tokens = total_tokens.saturating_add(count(&input));
+
+                let descriptor = ctx
+                    .tools
+                    .iter()
+                    .find(|descriptor| descriptor.name == tool)
+                    .cloned();
+                let mut dispatched = false;
+                let mut kind = StepKind::Tool;
+                let (text, is_error, exit_code, sandboxed, duration_ms) = match descriptor {
+                    None => (format!("unknown tool `{tool}`"), true, None, false, 0),
+                    Some(descriptor) => {
+                        let interception = intercept(
+                            &descriptor,
+                            &arguments,
+                            &ctx.guard,
+                            ctx.approvals.as_ref(),
+                            &step_id,
+                        );
+                        match interception {
+                            Interception::Denied { detail } => {
+                                blocked += 1;
+                                kind = StepKind::Guard;
+                                let record = TraceRecord::GuardVerdict {
+                                    v: 1,
+                                    ts: ctx.clock.now_ms(),
+                                    run_id: ctx.run_id.clone(),
+                                    turn,
+                                    step,
+                                    name: tool.clone(),
+                                    verdict: GuardVerdictKind::Deny,
+                                    rule: Some(detail.clone()),
+                                };
+                                if let Err(error) = write_trace(ctx, record, &mut step) {
+                                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                                    break;
+                                }
+                                (detail, true, None, false, 0)
+                            }
+                            Interception::ApprovalRequired { detail } => {
+                                approvals_required += 1;
+                                kind = StepKind::Guard;
+                                let record = TraceRecord::GuardVerdict {
+                                    v: 1,
+                                    ts: ctx.clock.now_ms(),
+                                    run_id: ctx.run_id.clone(),
+                                    turn,
+                                    step,
+                                    name: tool.clone(),
+                                    verdict: GuardVerdictKind::RequireApproval,
+                                    rule: Some(detail.clone()),
+                                };
+                                if let Err(error) = write_trace(ctx, record, &mut step) {
+                                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                                    break;
+                                }
+                                (detail, true, None, false, 0)
+                            }
+                            Interception::Allow => {
+                                let record = TraceRecord::GuardVerdict {
+                                    v: 1,
+                                    ts: ctx.clock.now_ms(),
+                                    run_id: ctx.run_id.clone(),
+                                    turn,
+                                    step,
+                                    name: tool.clone(),
+                                    verdict: GuardVerdictKind::Allow,
+                                    rule: None,
+                                };
+                                if let Err(error) = write_trace(ctx, record, &mut step) {
+                                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                                    break;
+                                }
+                                let approval = match ctx
+                                    .approvals
+                                    .as_ref()
+                                    .and_then(|ledger| ledger.lookup(&step_id))
+                                {
+                                    Some(Decision::Granted) => Approval::Granted,
+                                    Some(Decision::Denied) => Approval::Denied,
+                                    None => Approval::None,
+                                };
+                                let meta = HarnessMeta {
+                                    run_id: ctx.run_id.clone(),
+                                    turn,
+                                    step_id: step_id.clone(),
+                                    deadline_ms: ctx
+                                        .clock
+                                        .now_ms()
+                                        .max(0) as u64
+                                        + descriptor.timeout_ms as u64,
+                                    approval,
+                                };
+                                let result = tool_dispatch::dispatch(
+                                    ctx.dispatcher.as_mut(),
+                                    &tool,
+                                    &arguments,
+                                    Some(&meta),
+                                );
+                                dispatched = true;
+                                tool_calls += 1;
+                                (
+                                    result.text,
+                                    result.is_error,
+                                    result.exit_code,
+                                    result.sandboxed,
+                                    result.duration_ms,
+                                )
+                            }
+                        }
+                    }
+                };
+
+                // `break` inside the match sets `stop`; do not record a result
+                // for a run that is already terminal.
+                if stop.is_some() {
+                    break;
+                }
+
+                push_event(
+                    &mut events,
+                    &mut next_seq,
+                    Event::ToolResult {
+                        name: tool.clone(),
+                        text: text.clone(),
+                    },
+                );
+                let tokens = count(&text);
+                total_tokens = total_tokens.saturating_add(tokens);
+                records.push(StepRecord {
+                    turn,
+                    step: call_step,
+                    kind: kind.as_str().into(),
+                    label: tool.clone(),
+                    detail: cap(&text, 4000),
+                    ok: !is_error,
+                    tokens,
+                    duration_ms,
+                });
+
+                let record = TraceRecord::ToolResult {
+                    v: 1,
+                    ts: ctx.clock.now_ms(),
+                    run_id: ctx.run_id.clone(),
+                    turn,
+                    step,
+                    name: tool.clone(),
+                    is_error,
+                    output: cap(&text, 8000),
+                    duration_ms,
+                    exit_code,
+                    sandboxed,
+                };
+                if let Err(error) = write_trace(ctx, record, &mut step) {
+                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                    break;
+                }
+
+                if dispatched
+                    && !is_error
+                    && verification::needs_verification(&tool)
+                    && !ctx.verifiers.is_empty()
+                {
+                    for command in ctx.verifiers.clone() {
+                        let verification =
+                            verification::run_command(&ctx.sandbox, &command);
+                        push_event(
+                            &mut events,
+                            &mut next_seq,
+                            Event::ToolResult {
+                                name: format!("verify:{command}"),
+                                text: verification.output.clone(),
+                            },
+                        );
+                        let tokens = count(&verification.output);
+                        total_tokens = total_tokens.saturating_add(tokens);
+                        let verify_step = step;
+                        records.push(StepRecord {
+                            turn,
+                            step: verify_step,
+                            kind: StepKind::Verify.as_str().into(),
+                            label: command.clone(),
+                            detail: cap(&verification.output, 4000),
+                            ok: verification.ok,
+                            tokens,
+                            duration_ms: verification.duration_ms,
+                        });
+                        let record = TraceRecord::VerifyResult {
+                            v: 1,
+                            ts: ctx.clock.now_ms(),
+                            run_id: ctx.run_id.clone(),
+                            turn,
+                            step: verify_step,
+                            command: command.clone(),
+                            ok: verification.ok,
+                            exit_code: verification.exit,
+                            duration_ms: verification.duration_ms,
+                            output: cap(&verification.output, 4000),
+                        };
+                        if let Err(error) = write_trace(ctx, record, &mut step) {
+                            stop = Some((RunStatus::Error, format!("trace: {error}")));
+                            break;
+                        }
+                        verifications.push(verification);
+                    }
+                    if stop.is_some() {
+                        break;
+                    }
+                }
+            }
+            PolicyAction::Stop { reason } => {
+                let failed = reason.starts_with("provider error:");
+                let tokens = count(&reason);
+                total_tokens = total_tokens.saturating_add(tokens);
+                push_event(
+                    &mut events,
+                    &mut next_seq,
+                    Event::Assistant {
+                        text: reason.clone(),
+                    },
+                );
+                let finish_step = step;
+                let record = TraceRecord::ModelReply {
+                    v: 1,
+                    ts: ctx.clock.now_ms(),
+                    run_id: ctx.run_id.clone(),
+                    turn,
+                    step: finish_step,
+                    text: reason.clone(),
+                    tokens_in: plan.used_tokens,
+                    tokens_out: tokens,
+                    tool_calls: Vec::new(),
+                };
+                if let Err(error) = write_trace(ctx, record, &mut step) {
+                    stop = Some((RunStatus::Error, format!("trace: {error}")));
+                    break;
+                }
+                records.push(StepRecord {
+                    turn,
+                    step: finish_step,
+                    kind: StepKind::Finish.as_str().into(),
+                    label: "finish".into(),
+                    detail: cap(&reason, 4000),
+                    ok: !failed,
+                    tokens,
+                    duration_ms: 0,
+                });
+                if !failed {
+                    final_text = Some(reason.clone());
+                }
+                stop = Some((
+                    if failed {
+                        RunStatus::Error
+                    } else {
+                        RunStatus::Completed
+                    },
+                    reason,
+                ));
+                break;
+            }
+        }
+    }
+
+    let (status, reason) = stop.unwrap_or_else(|| {
+        (
+            RunStatus::Error,
+            "loop ended without a terminal action".into(),
+        )
+    });
+
+    let head = PlanHead {
+        run_id: ctx.run_id.clone(),
+        turn: turn.max(1),
+    };
+    let final_plan = compile_at(&events, &ctx.config, &head);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let record = TraceRecord::RunFinished {
+        v: 1,
+        ts: ctx.clock.now_ms(),
+        run_id: ctx.run_id.clone(),
+        turn,
+        step,
+        status,
+        reason: reason.clone(),
+        turns: turn,
+        tool_calls,
+        tokens: final_plan.used_tokens,
+        duration_ms,
+    };
+    let trace_error = write_trace(ctx, record, &mut step).err();
+
+    let (status, reason) = match trace_error {
+        Some(error) => (RunStatus::Error, format!("trace: {error}")),
+        None => (status, reason),
+    };
+
+    RunReport {
+        run_id: ctx.run_id.clone(),
+        status,
+        reason,
+        turns: turn,
+        tool_calls,
+        tokens: final_plan.used_tokens.max(last_used),
+        total_tokens,
+        duration_ms,
+        final_text,
+        steps: records,
+        children: Vec::new(),
+        blocked,
+        approvals_required,
+        redactions,
+        verifications,
+        trace_path: ctx.trace.path().to_path_buf(),
+    }
+}
+
+fn write_trace(
+    ctx: &mut RunContext,
+    record: TraceRecord,
+    step: &mut u32,
+) -> Result<(), String> {
+    ctx.trace.write(&record).map_err(|error| error.to_string())?;
+    *step += 1;
+    Ok(())
+}
+
+fn emit_budget_exhausted(
+    ctx: &mut RunContext,
+    step: &mut u32,
+    turn: u32,
+    limit: &BudgetLimit,
+    reason: &str,
+) {
+    let record = TraceRecord::BudgetExhausted {
+        v: 1,
+        ts: ctx.clock.now_ms(),
+        run_id: ctx.run_id.clone(),
+        turn,
+        step: *step,
+        reason: reason.to_string(),
+        limit: *limit,
+    };
+    let _ = write_trace(ctx, record, step);
+}
+
+fn status_for_limit(limit: BudgetLimit) -> RunStatus {
+    match limit {
+        BudgetLimit::Turns => RunStatus::MaxTurns,
+        BudgetLimit::ToolCalls => RunStatus::MaxToolCalls,
+        BudgetLimit::TotalTokens | BudgetLimit::ContextTokens => RunStatus::TokenBudget,
+        BudgetLimit::Seconds => RunStatus::Timeout,
+        BudgetLimit::Depth => RunStatus::Error,
+    }
+}
+
+fn push_event(events: &mut Vec<LoggedEvent>, seq: &mut Seq, event: Event) {
+    events.push(LoggedEvent {
+        seq: *seq,
+        at: 0,
+        event,
+    });
+    *seq += 1;
+}
+
+fn cap(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn report_without_trace(
+    ctx: &RunContext,
+    _prompt: &str,
+    started: Instant,
+    status: RunStatus,
+    reason: String,
+) -> RunReport {
+    RunReport {
+        run_id: ctx.run_id.clone(),
+        status,
+        reason,
+        turns: 0,
+        tool_calls: 0,
+        tokens: 0,
+        total_tokens: 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+        final_text: None,
+        steps: Vec::new(),
+        children: Vec::new(),
+        blocked: 0,
+        approvals_required: 0,
+        redactions: 0,
+        verifications: Vec::new(),
+        trace_path: ctx.trace.path().to_path_buf(),
+    }
+}

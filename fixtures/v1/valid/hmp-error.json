@@ -1,0 +1,8 @@
+{
+  "code": -32004,
+  "message": "invalid arguments for `read_file`",
+  "data": {
+    "kind": "invalid_arguments",
+    "detail": { "pointer": "/path", "keyword": "type" }
+  }
+}

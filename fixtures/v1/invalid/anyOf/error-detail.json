@@ -1,0 +1,5 @@
+{
+  "code": -32602,
+  "message": "invalid params",
+  "data": { "kind": "invalid_params", "detail": 5 }
+}

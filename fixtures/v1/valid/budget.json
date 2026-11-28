@@ -1,0 +1,9 @@
+{
+  "maxTurns": 12,
+  "maxToolCalls": 24,
+  "maxContextTokens": 8192,
+  "maxTotalTokens": 120000,
+  "maxSeconds": 120,
+  "maxDepth": 2,
+  "stallAfter": 3
+}

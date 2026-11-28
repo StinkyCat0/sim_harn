@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "read_file",
+      "title": "Read file",
+      "description": "Read a UTF-8 text file from the workspace.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": { "path": { "type": "string" } }
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "write_file",
+      "title": "Write file",
+      "description": "Create a file or replace it whole.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "content"],
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" }
+        }
+      },
+      "sideEffects": "write",
+      "sandbox": "optional",
+      "approval": "policy",
+      "timeoutMs": 5000,
+      "version": "1.0.0"
+    }
+  ]
+}

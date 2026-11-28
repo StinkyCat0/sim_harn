@@ -1,0 +1,13 @@
+[package]
+name = "harness-protocol"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hmp-echo"
+path = "src/bin/hmp_echo.rs"
+
+[dependencies]
+harness-schema = { path = "../harness-schema" }
+serde.workspace = true
+serde_json.workspace = true

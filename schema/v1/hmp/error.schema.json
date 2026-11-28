@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/hmp/error.schema.json",
+  "title": "HMP error object",
+  "description": "JSON-RPC error plus a harness kind so a client can branch without parsing messages.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "message"],
+  "properties": {
+    "code": { "type": "integer" },
+    "message": { "type": "string" },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "parse_error",
+            "invalid_request",
+            "method_not_found",
+            "invalid_params",
+            "internal",
+            "guard_denied",
+            "approval_required",
+            "tool_not_found",
+            "invalid_arguments",
+            "budget_exhausted",
+            "sandbox_unavailable",
+            "timeout",
+            "cancelled",
+            "not_initialized"
+          ]
+        },
+        "detail": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "object" },
+            { "type": "array" }
+          ]
+        }
+      }
+    }
+  }
+}

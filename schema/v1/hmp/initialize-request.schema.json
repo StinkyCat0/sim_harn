@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/hmp/initialize-request.schema.json",
+  "title": "HMP initialize request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocolVersion", "capabilities", "clientInfo"],
+  "properties": {
+    "protocolVersion": { "type": "string", "pattern": "\\S" },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools"],
+      "properties": {
+        "tools": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        }
+      }
+    },
+    "clientInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "pattern": "\\S" },
+        "version": { "type": "string", "pattern": "\\S" }
+      }
+    }
+  }
+}

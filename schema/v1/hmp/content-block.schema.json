@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/hmp/content-block.schema.json",
+  "title": "HMP content block",
+  "description": "A tool result is a list of these: text for humans, json for structure.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "text" },
+        "text": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "json"],
+      "properties": {
+        "type": { "const": "json" },
+        "json": {}
+      }
+    }
+  ]
+}

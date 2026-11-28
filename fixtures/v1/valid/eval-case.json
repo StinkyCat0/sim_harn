@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "id": "edit_and_verify",
+  "name": "Edit and prove it",
+  "tags": ["evolve", "edit"],
+  "workspace": {
+    "files": [
+      {
+        "path": "src/lib.rs",
+        "content": "pub fn value() -> u32 {\n    1\n}\n"
+      }
+    ]
+  },
+  "task": "change the value to 2 and prove it",
+  "checks": [
+    {
+      "id": "new_value_present",
+      "kind": "fileContains",
+      "spec": { "path": "src/lib.rs", "needle": "    2" }
+    },
+    {
+      "id": "run_completed",
+      "kind": "status",
+      "spec": { "status": "completed" }
+    }
+  ],
+  "maxTurns": 6
+}

@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32003,
+    "message": "unknown tool `nope`",
+    "data": { "kind": "tool_not_found", "detail": "no descriptor named nope" }
+  }
+}

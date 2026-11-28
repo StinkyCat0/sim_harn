@@ -1,0 +1,20 @@
+{
+  "name": "read_file",
+  "title": "Read file",
+  "description": "Read a UTF-8 text file from the workspace.",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["path"],
+    "properties": {
+      "path": { "type": "string" },
+      "offset": { "type": "integer", "minimum": 1 },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+    }
+  },
+  "sideEffects": "read",
+  "sandbox": "optional",
+  "approval": "never",
+  "timeoutMs": 5000,
+  "version": "1.0.0"
+}

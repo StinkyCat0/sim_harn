@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "edit_and_verify",
+  "name": "Edit and prove it",
+  "tags": ["evolve"],
+  "workspace": { "files": [] },
+  "task": "x",
+  "checks": [],
+  "maxTurns": 6
+}

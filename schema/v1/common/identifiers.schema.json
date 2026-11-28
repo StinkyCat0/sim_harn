@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/common/identifiers.schema.json",
+  "title": "Identifiers",
+  "description": "The only shapes an identifier may take. Every other schema $refs these definitions.",
+  "$defs": {
+    "runId": {
+      "type": "string",
+      "pattern": "^run-[0-9]{13}-[0-9a-f]{6}$"
+    },
+    "turnId": {
+      "type": "string",
+      "pattern": "^run-[0-9]{13}-[0-9a-f]{6}:t[0-9]+$"
+    },
+    "stepId": {
+      "type": "string",
+      "pattern": "^run-[0-9]{13}-[0-9a-f]{6}:t[0-9]+:s[0-9]+$"
+    },
+    "problemId": {
+      "type": "string",
+      "pattern": "^P[0-9]+$"
+    },
+    "attemptId": {
+      "type": "string",
+      "pattern": "^P[0-9]+:a[0-9]+$"
+    },
+    "harnessDigest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "caseId": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "bundleId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    }
+  }
+}

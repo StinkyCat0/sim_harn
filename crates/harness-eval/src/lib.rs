@@ -1,0 +1,19 @@
+//! Evaluation: cases with hidden checks, splits, scores, and reports.
+
+pub mod case_runner;
+pub mod check;
+pub mod eval_case;
+pub mod report_io;
+pub mod score_aggregation;
+pub mod split;
+pub mod suite;
+pub mod workspace_fixture;
+
+pub use case_runner::{run_case, CaseOutcome, CasePolicy, ScriptedCases};
+pub use eval_case::load as load_case;
+pub use score_aggregation::score;
+pub use split::SplitName;
+pub use suite::run_split;
+
+#[cfg(test)]
+mod tests;

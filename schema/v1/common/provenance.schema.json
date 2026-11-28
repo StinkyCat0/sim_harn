@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/common/provenance.schema.json",
+  "title": "Provenance",
+  "description": "Where an attempt came from: the run, the arm's domain, the policy, the harness digest, and the round.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runId", "domain", "benchmark", "policy", "harnessDigest", "round"],
+  "properties": {
+    "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+    "domain": { "type": "string", "pattern": "\\S" },
+    "benchmark": { "type": "string", "pattern": "\\S" },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": { "type": "string", "pattern": "\\S" },
+        "model": { "type": "string", "pattern": "\\S" }
+      }
+    },
+    "harnessDigest": { "$ref": "common/identifiers.schema.json#/$defs/harnessDigest" },
+    "round": { "type": "integer", "minimum": 0 }
+  }
+}

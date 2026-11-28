@@ -1,0 +1,8 @@
+{
+  "runId": "run-1700000000000-a1b2c3",
+  "domain": "coding_source",
+  "benchmark": "local_coding_v1",
+  "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+  "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "round": 0
+}

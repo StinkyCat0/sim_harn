@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "runId": "run-1700000000000-a1b2c3",
+  "createdAt": 1700000000200,
+  "split": "evolve",
+  "passed": 1,
+  "total": 1,
+  "score": 100.0,
+  "durationMs": 55,
+  "cases": [
+    {
+      "id": "edit_and_verify",
+      "passed": true,
+      "status": "completed",
+      "turns": 2,
+      "toolCalls": 1,
+      "tokens": 1200,
+      "durationMs": 41,
+      "checks": [
+        { "id": "new_value_present", "passed": true, "detail": "    2" },
+        { "id": "run_completed", "passed": true, "detail": "finished in 2 turns" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/harness/trace-record.schema.json",
+  "title": "Trace record",
+  "description": "One line of trace.jsonl. The common fields are repeated per branch because each branch is closed (additionalProperties: false).",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "task", "domain", "benchmark", "policy", "budget"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "run_started" },
+        "task": { "type": "string", "pattern": "\\S" },
+        "domain": { "type": "string", "pattern": "\\S" },
+        "benchmark": { "type": "string", "pattern": "\\S" },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "model"],
+          "properties": {
+            "provider": { "type": "string", "pattern": "\\S" },
+            "model": { "type": "string", "pattern": "\\S" }
+          }
+        },
+        "budget": { "$ref": "common/budget.schema.json" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "promptDigest", "usedTokens", "effectiveTokens"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "context_compiled" },
+        "promptDigest": { "$ref": "common/identifiers.schema.json#/$defs/harnessDigest" },
+        "usedTokens": { "type": "integer", "minimum": 0 },
+        "effectiveTokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "provider", "model", "promptDigest"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "model_request" },
+        "provider": { "type": "string", "pattern": "\\S" },
+        "model": { "type": "string", "pattern": "\\S" },
+        "promptDigest": { "$ref": "common/identifiers.schema.json#/$defs/harnessDigest" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "text", "tokensIn", "tokensOut", "toolCalls"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "model_reply" },
+        "text": { "type": "string" },
+        "tokensIn": { "type": "integer", "minimum": 0 },
+        "tokensOut": { "type": "integer", "minimum": 0 },
+        "toolCalls": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "arguments"],
+            "properties": {
+              "name": { "type": "string", "pattern": "\\S" },
+              "arguments": { "type": "object" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "name", "arguments"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "tool_call" },
+        "name": { "type": "string", "pattern": "\\S" },
+        "arguments": { "type": "object" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "name", "isError", "output", "durationMs", "sandboxed"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "tool_result" },
+        "name": { "type": "string", "pattern": "\\S" },
+        "isError": { "type": "boolean" },
+        "output": { "type": "string" },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "exitCode": { "type": "integer" },
+        "sandboxed": { "type": "boolean" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "name", "verdict"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "guard_verdict" },
+        "name": { "type": "string", "pattern": "\\S" },
+        "verdict": { "type": "string", "enum": ["allow", "require_approval", "deny"] },
+        "rule": { "type": "string", "pattern": "\\S" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "command", "ok", "durationMs", "output"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "verify_result" },
+        "command": { "type": "string", "pattern": "\\S" },
+        "ok": { "type": "boolean" },
+        "exitCode": { "type": "integer" },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "output": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "reason", "repeats"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "loop_stalled" },
+        "reason": { "type": "string", "pattern": "\\S" },
+        "repeats": { "type": "integer", "minimum": 1 }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "reason", "limit"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "budget_exhausted" },
+        "reason": { "type": "string", "pattern": "\\S" },
+        "limit": { "type": "string", "enum": ["turns", "toolCalls", "contextTokens", "totalTokens", "seconds", "depth"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "agent", "task"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "subrun_started" },
+        "agent": { "type": "string", "pattern": "\\S" },
+        "task": { "type": "string", "pattern": "\\S" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "agent", "status", "turns", "toolCalls", "summary"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "subrun_finished" },
+        "agent": { "type": "string", "pattern": "\\S" },
+        "status": { "type": "string", "enum": ["completed", "max_turns", "max_tool_calls", "token_budget", "timeout", "stall", "cancelled", "error"] },
+        "turns": { "type": "integer", "minimum": 0 },
+        "toolCalls": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "ts", "runId", "turn", "step", "type", "status", "reason", "turns", "toolCalls", "tokens", "durationMs"],
+      "properties": {
+        "v": { "const": 1 },
+        "ts": { "type": "integer", "minimum": 0 },
+        "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+        "turn": { "type": "integer", "minimum": 0 },
+        "step": { "type": "integer", "minimum": 0 },
+        "type": { "const": "run_finished" },
+        "status": { "type": "string", "enum": ["completed", "max_turns", "max_tool_calls", "token_budget", "timeout", "stall", "cancelled", "error"] },
+        "reason": { "type": "string", "pattern": "\\S" },
+        "turns": { "type": "integer", "minimum": 0 },
+        "toolCalls": { "type": "integer", "minimum": 0 },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "durationMs": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "protocolVersion": "2025-06-18",
+  "capabilities": { "tools": {} },
+  "clientInfo": { "name": "sim_harn", "version": "0.1.0" }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "harness-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+harness-schema = { path = "../harness-schema" }
+harness-artifact = { path = "../harness-artifact" }
+harness-eval = { path = "../harness-eval" }
+harness-loop = { path = "../harness-loop" }
+harness-provider = { path = "../harness-provider" }
+serde.workspace = true
+serde_json.workspace = true

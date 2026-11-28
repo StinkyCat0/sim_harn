@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/hmp/tool-call-params.schema.json",
+  "title": "HMP tools/call params",
+  "description": "The harness extension is optional so an MCP client can call the same server; when present it is strict.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "arguments"],
+  "properties": {
+    "name": { "type": "string", "pattern": "\\S" },
+    "arguments": { "type": "object" },
+    "_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness"],
+      "properties": {
+        "harness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runId", "turn", "stepId", "deadlineMs", "approval"],
+          "properties": {
+            "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+            "turn": { "type": "integer", "minimum": 1 },
+            "stepId": { "$ref": "common/identifiers.schema.json#/$defs/stepId" },
+            "deadlineMs": { "type": "integer", "minimum": 0 },
+            "approval": { "type": "string", "enum": ["none", "granted", "denied"] }
+          }
+        }
+      }
+    }
+  }
+}

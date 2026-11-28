@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/harness/tool-descriptor.schema.json",
+  "title": "Tool descriptor",
+  "description": "Everything the harness and the model may know about one tool.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "title",
+    "description",
+    "inputSchema",
+    "sideEffects",
+    "sandbox",
+    "approval",
+    "timeoutMs",
+    "version"
+  ],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+    "title": { "type": "string", "pattern": "\\S" },
+    "description": { "type": "string", "pattern": "\\S" },
+    "inputSchema": { "type": "object" },
+    "sideEffects": { "type": "string", "enum": ["read", "write", "exec", "network"] },
+    "sandbox": { "type": "string", "enum": ["required", "optional", "forbidden"] },
+    "approval": { "type": "string", "enum": ["never", "always", "policy"] },
+    "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 3600000 },
+    "version": { "type": "string", "pattern": "\\S" }
+  }
+}

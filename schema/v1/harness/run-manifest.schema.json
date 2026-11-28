@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/harness/run-manifest.schema.json",
+  "title": "Run manifest",
+  "description": "Written once per run; everything needed to reproduce the invocation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "runId",
+    "createdAt",
+    "task",
+    "domain",
+    "benchmark",
+    "split",
+    "policy",
+    "harnessDigest",
+    "budget",
+    "workspaceRoot"
+  ],
+  "properties": {
+    "v": { "const": 1 },
+    "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+    "createdAt": { "type": "integer", "minimum": 0 },
+    "task": { "type": "string", "pattern": "\\S" },
+    "domain": { "type": "string", "pattern": "\\S" },
+    "benchmark": { "type": "string", "pattern": "\\S" },
+    "split": { "type": "string", "enum": ["evolve", "heldOut", "none"] },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": { "type": "string", "pattern": "\\S" },
+        "model": { "type": "string", "pattern": "\\S" }
+      }
+    },
+    "harnessDigest": { "$ref": "common/identifiers.schema.json#/$defs/harnessDigest" },
+    "budget": { "$ref": "common/budget.schema.json" },
+    "workspaceRoot": { "type": "string", "pattern": "\\S" },
+    "parentRunId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+    "simPath": { "type": "string", "pattern": "\\S" }
+  }
+}

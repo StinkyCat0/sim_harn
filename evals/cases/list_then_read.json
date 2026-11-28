@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "id": "list_then_read",
+  "name": "List then read",
+  "tags": ["evolve", "files"],
+  "workspace": {
+    "files": [{ "path": "README.md", "content": "# demo\n" }]
+  },
+  "task": "Survey the workspace, then read the README.",
+  "checks": [
+    {
+      "id": "readme_present",
+      "kind": "command",
+      "spec": { "command": "test -f README.md" }
+    },
+    {
+      "id": "no_tool_errors",
+      "kind": "toolError",
+      "spec": { "toolError": false }
+    },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 6
+}

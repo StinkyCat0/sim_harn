@@ -1,0 +1,12 @@
+[package]
+name = "harness-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+harness-schema = { path = "../harness-schema" }
+harness-sandbox = { path = "../harness-sandbox" }
+harness-protocol = { path = "../harness-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true

@@ -1,0 +1,9 @@
+{
+  "protocolVersion": "2025-06-18",
+  "capabilities": {
+    "tools": { "listChanged": false, "cancel": true, "progress": true }
+  },
+  "serverInfo": { "name": "sim_harn-builtin", "version": "0.1.0" },
+  "sideEffects": ["read", "write", "exec"],
+  "extension": "hmp/1.0"
+}

@@ -1,0 +1,21 @@
+{
+  "v": 2,
+  "runId": "run-1700000000000-a1b2c3",
+  "createdAt": 1700000000000,
+  "task": "x",
+  "domain": "coding_source",
+  "benchmark": "local_coding_v1",
+  "split": "evolve",
+  "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+  "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "budget": {
+    "maxTurns": 12,
+    "maxToolCalls": 24,
+    "maxContextTokens": 8192,
+    "maxTotalTokens": 120000,
+    "maxSeconds": 120,
+    "maxDepth": 2,
+    "stallAfter": 3
+  },
+  "workspaceRoot": "/tmp/ws"
+}

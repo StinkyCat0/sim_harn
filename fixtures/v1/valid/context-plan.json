@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "runId": "run-1700000000000-a1b2c3",
+  "turn": 2,
+  "budgetTokens": 8192,
+  "reserveTokens": 256,
+  "effectiveTokens": 7936,
+  "usedTokens": 1200,
+  "promptDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "segments": [
+    {
+      "id": "sys",
+      "source": "system",
+      "label": "system",
+      "priority": "pinned",
+      "tokens": 34,
+      "originalTokens": 34,
+      "fate": { "status": "included" }
+    },
+    {
+      "id": "ev:7",
+      "seq": 7,
+      "source": "tool_result",
+      "label": "result · cargo test",
+      "priority": "low",
+      "tokens": 0,
+      "originalTokens": 6104,
+      "fate": { "status": "dropped", "reason": "budget: stale tool output" }
+    }
+  ],
+  "stats": { "events": 10, "included": 1, "dropped": 1, "truncated": 0, "compacted": 0 },
+  "compileMicros": 87
+}

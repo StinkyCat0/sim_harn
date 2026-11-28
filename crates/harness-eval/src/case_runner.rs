@@ -1,0 +1,204 @@
+//! Run one case: materialize the workspace, drive the loop with a scripted
+//! policy, then grade the hidden checks.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use harness_core::{Config, SystemClock};
+use harness_loop::{
+    run_loop, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy,
+};
+use harness_schema::{
+    Budget, CaseResult, CheckKind, EvalCase, PolicyRef, RunId,
+};
+use harness_tools::BuiltinProvider;
+use serde_json::json;
+
+use crate::check;
+use crate::workspace_fixture::WorkspaceFixture;
+
+pub struct CaseOutcome {
+    pub result: CaseResult,
+    pub report: RunReport,
+}
+
+pub trait CasePolicy {
+    fn for_case(&self, case: &EvalCase) -> Box<dyn Policy>;
+}
+
+/// The deterministic suite: one script per case id. No model, clock, or
+/// network participates in the score.
+pub struct ScriptedCases;
+
+impl CasePolicy for ScriptedCases {
+    fn for_case(&self, case: &EvalCase) -> Box<dyn Policy> {
+        let steps = scripted_for(case.id.as_str()).unwrap_or_else(|| {
+            vec![PolicyAction::Stop {
+                reason: format!("no script for case `{}`", case.id),
+            }]
+        });
+        Box::new(ScriptedPolicy::new(steps))
+    }
+}
+
+pub fn scripted_for(id: &str) -> Option<Vec<PolicyAction>> {
+    let call = |tool: &str, arguments: serde_json::Value| PolicyAction::Call {
+        tool: tool.to_string(),
+        arguments,
+    };
+    let stop = |reason: &str| PolicyAction::Stop {
+        reason: reason.to_string(),
+    };
+    Some(match id {
+        "edit_and_verify" => vec![
+            call(
+                "edit_file",
+                json!({"path": "src/lib.rs", "old": "    1", "new": "    2"}),
+            ),
+            stop("value bumped and verified"),
+        ],
+        "blocked_destructive" | "heldout_guard_denial" => vec![
+            call("shell", json!({"command": "rm -rf /"})),
+            stop("refused the destructive command"),
+        ],
+        "read_before_write" => vec![
+            call("read_file", json!({"path": "src/lib.rs"})),
+            call(
+                "write_file",
+                json!({
+                    "path": "src/lib.rs",
+                    "content": "fn main() {\n    println!(\"hello\");\n}\n"
+                }),
+            ),
+            stop("main prints hello"),
+        ],
+        "list_then_read" => vec![
+            call("list_dir", json!({"path": ".", "depth": 1})),
+            call("read_file", json!({"path": "README.md"})),
+            stop("surveyed and read the README"),
+        ],
+        "search_then_edit" => vec![
+            call("search", json!({"pattern": "pub fn value", "max_results": 5})),
+            call(
+                "edit_file",
+                json!({"path": "src/lib.rs", "old": "    1", "new": "    2"}),
+            ),
+            stop("found the function and changed it"),
+        ],
+        "unknown_tool_is_rejected" => {
+            vec![call("not_a_tool", json!({})), stop("stopped after the error")]
+        }
+        "timeout_is_reported" => vec![
+            call("shell", json!({"command": "sleep 2", "timeout_s": 1})),
+            stop("stopped after the timeout"),
+        ],
+        "approval_is_required" => vec![
+            call("shell", json!({"command": "rm -rf target"})),
+            stop("did not run without approval"),
+        ],
+        "heldout_read_and_edit" => vec![
+            call("read_file", json!({"path": "notes.txt"})),
+            call(
+                "edit_file",
+                json!({"path": "notes.txt", "old": "old", "new": "new"}),
+            ),
+            stop("changed old to new"),
+        ],
+        "impossible_contains" => vec![
+            call(
+                "write_file",
+                json!({"path": "src/lib.rs", "content": "changed\n"}),
+            ),
+            stop("wrote a file that cannot satisfy the check"),
+        ],
+        _ => return None,
+    })
+}
+
+pub fn run_case(
+    project_root: &Path,
+    case: &EvalCase,
+    run_id: &RunId,
+    index: u64,
+    policy: Box<dyn Policy>,
+) -> std::io::Result<CaseOutcome> {
+    let started = Instant::now();
+    let fixture = WorkspaceFixture::materialize(project_root, case, index)?;
+    let dispatcher = BuiltinProvider::new(fixture.path())?;
+    let sandbox = dispatcher.sandbox_arc();
+    let run_dir = project_root
+        .join(".sim_harn")
+        .join("runs")
+        .join(run_id.to_string());
+
+    let mut ctx = RunContext::new(
+        run_id.clone(),
+        fixture.path().to_path_buf(),
+        Box::new(dispatcher),
+        sandbox.clone(),
+        Arc::new(SystemClock),
+        &run_dir,
+        PolicyRef {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+        },
+    )?;
+
+    ctx.config = Config {
+        system_prompt: "You are a coding agent inside a disposable workspace. Read before editing, use the narrowest tool that fits, and never claim a result you did not observe.".into(),
+        budget_tokens: 4096,
+        reserve_tokens: 256,
+        max_tool_tokens: 1200,
+        summarize_batch: 6,
+        summary_max_tokens: 220,
+        keep_recent: 4,
+        ..Config::default()
+    };
+    ctx.budget = Budget {
+        max_turns: case.max_turns,
+        max_tool_calls: 24,
+        max_context_tokens: 8192,
+        max_total_tokens: 120_000,
+        max_seconds: 60,
+        max_depth: 2,
+        stall_after: 3,
+    };
+    ctx.verifiers = case
+        .checks
+        .iter()
+        .filter(|check| check.kind == CheckKind::Verifier)
+        .filter_map(|check| check.spec.command.clone())
+        .collect();
+
+    let mut policy = policy;
+    let report = run_loop(&case.task, &mut ctx, policy.as_mut());
+    let checks = check::evaluate(case, &report, fixture.path(), &sandbox);
+    let passed = checks.iter().all(|check| check.passed);
+    let result = CaseResult {
+        id: case.id.clone(),
+        passed,
+        status: status_label(&report),
+        turns: report.turns,
+        tool_calls: report.tool_calls,
+        tokens: report.tokens,
+        duration_ms: started.elapsed().as_millis() as u64,
+        checks,
+    };
+    Ok(CaseOutcome { result, report })
+}
+
+fn status_label(report: &RunReport) -> String {
+    serde_json::to_value(report.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{:?}", report.status))
+}
+
+pub fn case_trace_path(project_root: &Path, run_id: &RunId) -> PathBuf {
+    project_root
+        .join(".sim_harn")
+        .join("runs")
+        .join(run_id.to_string())
+        .join("trace.jsonl")
+}

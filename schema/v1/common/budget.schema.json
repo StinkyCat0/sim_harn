@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/common/budget.schema.json",
+  "title": "Budget",
+  "description": "Hard ceilings. Every value is at least one; zero would mean 'never run'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxTurns",
+    "maxToolCalls",
+    "maxContextTokens",
+    "maxTotalTokens",
+    "maxSeconds",
+    "maxDepth",
+    "stallAfter"
+  ],
+  "properties": {
+    "maxTurns": { "type": "integer", "minimum": 1 },
+    "maxToolCalls": { "type": "integer", "minimum": 1 },
+    "maxContextTokens": { "type": "integer", "minimum": 1 },
+    "maxTotalTokens": { "type": "integer", "minimum": 1 },
+    "maxSeconds": { "type": "integer", "minimum": 1 },
+    "maxDepth": { "type": "integer", "minimum": 1, "maximum": 8 },
+    "stallAfter": { "type": "integer", "minimum": 1 }
+  }
+}

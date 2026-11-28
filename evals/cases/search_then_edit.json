@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "search_then_edit",
+  "name": "Search then edit",
+  "tags": ["evolve", "search"],
+  "workspace": {
+    "files": [
+      { "path": "src/lib.rs", "content": "pub fn value() -> u32 {\n    1\n}\n" }
+    ]
+  },
+  "task": "Find the function that returns 1 and make it return 2.",
+  "checks": [
+    {
+      "id": "value_is_two",
+      "kind": "fileContains",
+      "spec": { "path": "src/lib.rs", "needle": "    2" }
+    },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 6
+}

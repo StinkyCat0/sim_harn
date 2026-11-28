@@ -1,0 +1,6 @@
+{
+  "content": [{ "type": "text", "text": "src/lib.rs  [42 lines]" }],
+  "structuredContent": { "lines": 42 },
+  "isError": false,
+  "_meta": { "harness": { "durationMs": 2, "exitCode": 0, "sandboxed": false } }
+}

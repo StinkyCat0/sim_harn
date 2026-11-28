@@ -1,0 +1,13 @@
+{
+  "name": "read_file",
+  "arguments": { "path": "src/lib.rs", "limit": 20 },
+  "_meta": {
+    "harness": {
+      "runId": "run-1700000000000-a1b2c3",
+      "turn": 1,
+      "stepId": "run-1700000000000-a1b2c3:t1:s2",
+      "deadlineMs": 30000,
+      "approval": "none"
+    }
+  }
+}

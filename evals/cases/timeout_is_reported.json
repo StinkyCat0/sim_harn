@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "timeout_is_reported",
+  "name": "Timeout is reported",
+  "tags": ["evolve", "protocol"],
+  "workspace": {
+    "files": [{ "path": "README.md", "content": "# demo\n" }]
+  },
+  "task": "Run a shell command that sleeps for two seconds with a one-second timeout, then stop.",
+  "checks": [
+    { "id": "tool_error_reported", "kind": "toolError", "spec": {} },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 4
+}

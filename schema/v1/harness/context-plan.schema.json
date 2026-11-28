@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/harness/context-plan.schema.json",
+  "title": "Context plan",
+  "description": "Exactly what the model will receive, plus the fate of every event that did not make it verbatim.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "runId",
+    "turn",
+    "budgetTokens",
+    "reserveTokens",
+    "effectiveTokens",
+    "usedTokens",
+    "promptDigest",
+    "segments",
+    "stats",
+    "compileMicros"
+  ],
+  "properties": {
+    "v": { "const": 1 },
+    "runId": { "$ref": "common/identifiers.schema.json#/$defs/runId" },
+    "turn": { "type": "integer", "minimum": 0 },
+    "budgetTokens": { "type": "integer", "minimum": 0 },
+    "reserveTokens": { "type": "integer", "minimum": 0 },
+    "effectiveTokens": { "type": "integer", "minimum": 0 },
+    "usedTokens": { "type": "integer", "minimum": 0 },
+    "promptDigest": { "$ref": "common/identifiers.schema.json#/$defs/harnessDigest" },
+    "segments": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "source", "label", "priority", "tokens", "originalTokens", "fate"],
+        "properties": {
+          "id": { "type": "string", "pattern": "\\S" },
+          "seq": { "type": "integer", "minimum": 0 },
+          "source": {
+            "type": "string",
+            "enum": ["system", "rules", "task", "memo", "scratchpad", "user", "assistant", "tool_call", "tool_result", "summary"]
+          },
+          "label": { "type": "string", "pattern": "\\S" },
+          "priority": { "type": "string", "enum": ["pinned", "recent", "normal", "low"] },
+          "tokens": { "type": "integer", "minimum": 0 },
+          "originalTokens": { "type": "integer", "minimum": 0 },
+          "fate": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status"],
+                "properties": { "status": { "const": "included" } }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "dropped"],
+                "properties": {
+                  "status": { "const": "truncated" },
+                  "dropped": { "type": "integer", "minimum": 0 }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "reason"],
+                "properties": {
+                  "status": { "const": "dropped" },
+                  "reason": { "type": "string", "pattern": "\\S" }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "into"],
+                "properties": {
+                  "status": { "const": "summarized" },
+                  "into": { "type": "string", "pattern": "\\S" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["events", "included", "dropped", "truncated", "compacted"],
+      "properties": {
+        "events": { "type": "integer", "minimum": 0 },
+        "included": { "type": "integer", "minimum": 0 },
+        "dropped": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "integer", "minimum": 0 },
+        "compacted": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "compileMicros": { "type": "integer", "minimum": 0 }
+  }
+}

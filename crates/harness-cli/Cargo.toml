@@ -1,0 +1,25 @@
+[package]
+name = "harness-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "sim_harn"
+path = "src/main.rs"
+
+[dependencies]
+harness-schema = { path = "../harness-schema" }
+harness-protocol = { path = "../harness-protocol" }
+harness-core = { path = "../harness-core" }
+harness-context = { path = "../harness-context" }
+harness-tools = { path = "../harness-tools" }
+harness-sandbox = { path = "../harness-sandbox" }
+harness-guard = { path = "../harness-guard" }
+harness-provider = { path = "../harness-provider" }
+harness-loop = { path = "../harness-loop" }
+harness-eval = { path = "../harness-eval" }
+harness-artifact = { path = "../harness-artifact" }
+harness-sim = { path = "../harness-sim" }
+harness-daemon = { path = "../harness-daemon" }
+serde.workspace = true
+serde_json.workspace = true

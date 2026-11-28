@@ -1,0 +1,49 @@
+# Build and verification
+
+`cargo run -p xtask -- all` runs seven stages in a load-bearing order. Each
+banner names what a green run proves; a failure prints the exit code, the exact
+command, and the last 40 lines of combined output.
+
+```text
+[1/7] fmt — formatting is canonical so diffs are reviewable
+[2/7] check — every crate type-checks
+[3/7] schema — every schema and fixture agrees
+[4/7] protocol — the wire protocol holds its contracts
+[5/7] units — layer invariants
+[6/7] e2e — the layers compose
+[7/7] build — the shipped binary links
+```
+
+## Why this order
+
+1. **fmt** first: a formatting diff hides a semantic one, and a formatter
+   failure is cheap to fix before anything compiles.
+2. **check** before tests: a type error is not a test failure, and
+   `--all-targets` includes test code so a broken test signature surfaces here.
+3. **schema** before protocol and units: every layer's DTO is pinned to a
+   schema fixture. If a schema and its Rust type disagree, every later test
+   would be measuring the wrong object.
+4. **protocol** before units: HMP is the seam between the harness and any
+   external tool process; its contract failures are not layer bugs.
+5. **units** before e2e: cheap invariant tests localize a break that the
+   end-to-end test would only report as a wrong score.
+6. **e2e** before build: composition is the actual product claim, and a debug
+   test binary is far cheaper than a release build.
+7. **build** last: the only stage that proves the shipped artifact links with
+   the release profile.
+
+A single stage can be run by name (`cargo run -p xtask -- schema`); the number
+in the banner is always the stage's position in the full table, so `[3/7]`
+identifies the same proof whether you ran one stage or all of them.
+
+## What a green run proves, and what it does not
+
+- Green means: the tree formats, type-checks across all targets, agrees with
+  its schemas on the fixtures, honors the protocol contracts, passes layer
+  invariants, composes end to end, and links a release binary.
+- Green does not mean: a real model produced a good answer, a hosted benchmark
+  passed, or the sandbox isolated anything. Those are checked separately:
+  model calls are manual (`sim_harn provider test`), and sandbox tests report
+  *skipped* when `bwrap` cannot create namespaces — never *passed*.
+- All automated proof uses `ScriptedPolicy`. No network, no API key, no clock
+  dependence.

@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "runId": "run-1700000000000-a1b2c3",
+  "round": 2,
+  "citedProblemId": "P5",
+  "newProblemName": "premature completion",
+  "candidateIndex": 0,
+  "baseHarnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "rationale": "The stop rule accepts an assistant message before the verifier has run; require the verifier record first.",
+  "diff": {
+    "files": [
+      {
+        "path": "prompts/system.md",
+        "op": "update",
+        "content": "Stop only after a verifier result exists for the last edit.\n"
+      }
+    ]
+  },
+  "predicted": {
+    "fixes": ["edit_and_verify"],
+    "expectedScoreDelta": 12.5
+  },
+  "createdAt": 1700000000300
+}

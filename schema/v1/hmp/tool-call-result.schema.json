@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sim-harn.local/schema/v1/hmp/tool-call-result.schema.json",
+  "title": "HMP tools/call result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["content", "isError", "_meta"],
+  "properties": {
+    "content": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": { "$ref": "hmp/content-block.schema.json" }
+    },
+    "structuredContent": {},
+    "isError": { "type": "boolean" },
+    "_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness"],
+      "properties": {
+        "harness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["durationMs", "sandboxed"],
+          "properties": {
+            "durationMs": { "type": "integer", "minimum": 0 },
+            "exitCode": { "type": "integer" },
+            "sandboxed": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

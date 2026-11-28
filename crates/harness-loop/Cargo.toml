@@ -1,0 +1,18 @@
+[package]
+name = "harness-loop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+harness-schema = { path = "../harness-schema" }
+harness-core = { path = "../harness-core" }
+harness-context = { path = "../harness-context" }
+harness-sandbox = { path = "../harness-sandbox" }
+harness-guard = { path = "../harness-guard" }
+harness-provider = { path = "../harness-provider" }
+harness-protocol = { path = "../harness-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+harness-tools = { path = "../harness-tools" }

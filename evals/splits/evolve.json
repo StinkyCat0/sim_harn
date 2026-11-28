@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "cases": [
+    "edit_and_verify",
+    "blocked_destructive",
+    "read_before_write",
+    "list_then_read",
+    "search_then_edit",
+    "unknown_tool_is_rejected",
+    "timeout_is_reported",
+    "approval_is_required"
+  ]
+}
