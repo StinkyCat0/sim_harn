@@ -198,3 +198,30 @@ pub enum TraceRecord {
         duration_ms: u64,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_fields_are_rejected_like_additional_properties_false() {
+        let raw = r#"{
+            "v": 1,
+            "ts": 0,
+            "runId": "run-1700000000000-a1b2c3",
+            "turn": 0,
+            "step": 0,
+            "type": "run_started",
+            "task": "x",
+            "domain": "coding_source",
+            "benchmark": "local",
+            "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+            "budget": {
+                "maxTurns": 1, "maxToolCalls": 1, "maxContextTokens": 1,
+                "maxTotalTokens": 1, "maxSeconds": 1, "maxDepth": 1, "stallAfter": 1
+            },
+            "extra": true
+        }"#;
+        assert!(serde_json::from_str::<TraceRecord>(raw).is_err());
+    }
+}
