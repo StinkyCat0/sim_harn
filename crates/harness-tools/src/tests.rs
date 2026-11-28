@@ -117,3 +117,19 @@ fn a_provider_level_guard_blocks_a_direct_shell_call() {
     assert!(!ok.is_error);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn glob_matches_recursive_paths() {
+    let dir = workspace("glob");
+    std::fs::create_dir_all(dir.join("src/nested")).unwrap();
+    std::fs::write(dir.join("src/nested/main.rs"), "fn main() {}\n").unwrap();
+    let provider = BuiltinProvider::new(&dir).unwrap();
+    let found = provider.dispatch("glob", &json!({"pattern": "src/**/*.rs"}));
+    assert!(!found.is_error, "{found:?}");
+    assert!(
+        text(&found).contains("src/nested/main.rs"),
+        "{}",
+        text(&found)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

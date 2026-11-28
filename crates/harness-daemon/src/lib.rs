@@ -220,6 +220,7 @@ pub fn router(root: PathBuf) -> Router {
         .route("/api/runs/{id}/trace", get(run_trace))
         .route("/api/evals", get(evals))
         .route("/api/evals/{id}", get(eval))
+        .route("/api/sim/summary", get(sim_summary))
         .route("/api/sim/{run}", get(sim))
         .route("/api/sandbox", get(sandbox))
         .route("/api/sandbox/exec", post(sandbox_exec))
@@ -443,6 +444,7 @@ async fn chat_turn(
         Err(error @ (ChatError::NoProvider | ChatError::BadRequest(_))) => {
             Err((StatusCode::BAD_REQUEST, error.to_string()))
         }
+        Err(error @ ChatError::Busy(_)) => Err((StatusCode::CONFLICT, error.to_string())),
         Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
     }
 }
@@ -452,6 +454,7 @@ fn chat_error_response(error: ChatError) -> (StatusCode, String) {
         ChatError::NoProvider | ChatError::BadRequest(_) => {
             (StatusCode::BAD_REQUEST, error.to_string())
         }
+        ChatError::Busy(_) => (StatusCode::CONFLICT, error.to_string()),
         ChatError::Io(_) | ChatError::Internal(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
@@ -732,6 +735,77 @@ async fn eval(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
 }
 
+async fn sim_summary(State(state): State<AppState>) -> Json<Value> {
+    let dir = state.root.join(".sim_harn").join("sim");
+    let mut records = 0u32;
+    let mut problems = 0u32;
+    let mut attempts = 0u32;
+    let mut accepted = 0u32;
+    let mut fixed = 0u32;
+    let mut missed = 0u32;
+    let mut passed = 0u64;
+    let mut total = 0u64;
+    let mut latest = 0u64;
+    let mut domains = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<harness_schema::SimRecord>(&text) else {
+                continue;
+            };
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    latest = latest.max(
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_millis() as u64)
+                            .unwrap_or(0),
+                    );
+                }
+            }
+            records += 1;
+            problems += record.problems.len() as u32;
+            for problem in &record.problems {
+                for attempt in &problem.attempts {
+                    attempts += 1;
+                    fixed += attempt.fixed.len() as u32;
+                    missed += attempt.missed.len() as u32;
+                    if attempt.accepted {
+                        accepted += 1;
+                        passed += u64::from(attempt.passed);
+                        total += u64::from(attempt.total);
+                    }
+                    if !attempt.domain.is_empty() {
+                        domains.insert(attempt.domain.clone());
+                    }
+                }
+            }
+        }
+    }
+    let accepted_pass_rate = if total == 0 {
+        0.0
+    } else {
+        100.0 * passed as f64 / total as f64
+    };
+    Json(json!({
+        "records": records,
+        "problems": problems,
+        "attempts": attempts,
+        "accepted": accepted,
+        "fixed": fixed,
+        "missed": missed,
+        "acceptedPassRate": accepted_pass_rate,
+        "domains": domains,
+        "latestMs": latest,
+    }))
+}
+
 async fn sim(
     State(state): State<AppState>,
     AxumPath(run): AxumPath<String>,
@@ -787,6 +861,7 @@ async fn sandbox_exec(
 
 pub async fn serve(port: u16) -> std::io::Result<()> {
     let root = std::env::current_dir()?;
+    let _daemon_lock = lock::daemon_lock(&root)?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
     let addr = listener.local_addr()?;
     println!("sim_harn listening on http://{addr}");
@@ -809,6 +884,7 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 async fn desktop() -> std::io::Result<()> {
     let root = std::env::current_dir()?;
+    let _daemon_lock = lock::daemon_lock(&root)?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let addr = listener.local_addr()?;
     let url = format!("http://{addr}");

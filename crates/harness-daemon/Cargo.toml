@@ -13,6 +13,7 @@ harness-guard = { path = "../harness-guard" }
 harness-provider = { path = "../harness-provider" }
 harness-artifact = { path = "../harness-artifact" }
 harness-sim = { path = "../harness-sim" }
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true

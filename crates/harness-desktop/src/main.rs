@@ -162,6 +162,9 @@ struct ChatDone {
     tool_calls: u32,
     steps: usize,
     duration_ms: u64,
+    tokens_in: u32,
+    tokens_out: u32,
+    estimated_cost_usd: f64,
 }
 
 impl App {
@@ -442,15 +445,20 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "sim_harn: {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms]\n[run {} · session {}]\n\n",
+                        "sim_harn: {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms · {} in / {} out tokens · ~${:.4}]\n[run {} · session {}]\n\n",
                         done.status, reason, done.turns, done.tool_calls, done.steps,
-                        done.duration_ms, done.run_id, done.session_id
+                        done.duration_ms, done.tokens_in, done.tokens_out,
+                        done.estimated_cost_usd, done.run_id, done.session_id
                     ));
                     set_chat_status(
                         app,
                         &format!(
-                            "{} · {} turn(s) · {} tool(s) · {} ms",
-                            done.status, done.turns, done.tool_calls, done.duration_ms
+                            "{} · {} turn(s) · {} tool(s) · {} ms · ~${:.4}",
+                            done.status,
+                            done.turns,
+                            done.tool_calls,
+                            done.duration_ms,
+                            done.estimated_cost_usd
                         ),
                     );
                 }
@@ -509,6 +517,9 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         tool_calls: outcome.tool_calls,
         steps: outcome.steps.len(),
         duration_ms: outcome.duration_ms,
+        tokens_in: outcome.tokens_in,
+        tokens_out: outcome.tokens_out,
+        estimated_cost_usd: outcome.estimated_cost_usd,
     }
 }
 

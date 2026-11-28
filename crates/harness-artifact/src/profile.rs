@@ -370,7 +370,7 @@ mod tests {
         let root = seed("load", &bundle);
         let profile = load_profile(&root).unwrap();
         assert_eq!(profile.bundle_id.as_str(), "coding-default");
-        assert_eq!(profile.tools.len(), 6);
+        assert_eq!(profile.tools.len(), 8);
         assert_eq!(profile.task_prompt("go"), "Do: go");
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -5,6 +5,7 @@ pub mod argument_validation;
 pub mod dispatch;
 pub mod edit_ops;
 pub mod fs_ops;
+pub mod glob;
 pub mod search;
 pub mod shell_tool;
 pub mod tool_catalog;

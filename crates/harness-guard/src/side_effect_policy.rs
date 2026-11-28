@@ -74,14 +74,37 @@ fn granted(rules: &GuardRules, tool: &str, command: &str) -> bool {
     let tool = tool.to_ascii_lowercase();
     rules.approved.iter().any(|entry| {
         let entry = entry.trim().to_ascii_lowercase();
-        entry == "*"
-            || entry == tool
-            || (!command.is_empty()
-                && command
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with(&entry))
+        if entry.is_empty() {
+            return false;
+        }
+        if entry == "*" || entry == tool {
+            return true;
+        }
+        if command.is_empty() {
+            return false;
+        }
+        command_prefix_matches(command, &entry)
     })
+}
+
+/// Exact tool names are broad by design (`shell` approves shell). Command
+/// grants are narrower: a token-boundary prefix, and no shell composition after
+/// it. This prevents `git push` from approving `git push; rm -rf target`.
+fn command_prefix_matches(command: &str, grant: &str) -> bool {
+    if grant.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']) {
+        return false;
+    }
+    let command = command.trim_start().to_ascii_lowercase();
+    if !command.starts_with(grant) {
+        return false;
+    }
+    let rest = &command[grant.len()..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    !rest.contains([';', '&', '|', '>', '<', '`', '\n', '\r'])
+        && !rest.contains("$(")
+        && !rest.contains("${")
 }
 
 /// Check a tool call against the policy.
@@ -274,6 +297,14 @@ mod tests {
         );
         assert_eq!(
             check(&shell_tool, &shell("rm -rf target"), &rules),
+            Verdict::RequireApproval
+        );
+        assert_eq!(
+            check(&shell_tool, &shell("git push; rm -rf target"), &rules),
+            Verdict::RequireApproval
+        );
+        assert_eq!(
+            check(&shell_tool, &shell("git pushy"), &rules),
             Verdict::RequireApproval
         );
     }

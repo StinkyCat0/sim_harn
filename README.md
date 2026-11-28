@@ -119,7 +119,7 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
 | `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger; adopts the bundle's prompt, tools, budget, and guard policy |
 | `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies |
-| `sim_harn eval --split evolve\|heldOut` | runs the scripted suite and writes an eval report plus an index line |
+| `sim_harn eval --split evolve\|heldOut [--policy scripted\|model]` | runs the scripted or real-model suite and writes an eval report plus an index line |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
 | `sim_harn sim continue --from <runId> --harness <path> --domain <domain>` | copies the ledger, sets `carriedFrom`, writes the target manifest and SIM file, prints the new run id |
@@ -220,7 +220,7 @@ you> find why the schema test fails and fix it
 ```
 
 - Tools operate on the current repository: `read_file`, `edit_file`,
-  `write_file`, `list_dir`, `search`, `shell`.
+  `write_file`, `list_dir`, `search`, `grep`, `glob`, `shell`.
 - Unmistakable greetings like `hello world` are answered conversationally with
   tools withheld; anything containing a work keyword keeps the full agent loop.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
@@ -231,6 +231,9 @@ you> find why the schema test fails and fix it
   `.sim_harn/chat_history` (mode 0600).
 - The CLI and web UI run chat turns as daemon jobs: the web UI shows live
   steps, offers Stop, and persists the session id so a page reload can resume it.
+- Jobs persist under `.sim_harn/jobs/`; a daemon restart marks unfinished work
+  `interrupted` instead of silently losing it. Session turns take a cross-process
+  lock, so a second client gets `409 busy` rather than racing the transcript.
 - `/approve` stores an operator grant on the session; `/undo` restores the
   snapshot taken before the last turn. The web UI exposes both.
 - Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
@@ -280,12 +283,14 @@ Routes:
 | `/api/sessions/{id}/undo` POST | restore the snapshot from before the last turn |
 | `/api/runs`, `/api/runs/{id}`, `/api/runs/{id}/trace` | run list, manifest, trace text |
 | `/api/evals`, `/api/evals/{id}` | report list/detail |
+| `/api/sim/summary` | aggregate SIM ledger metrics |
 | `/api/sim/{run}` | SIM ledger |
 | `/api/sandbox`, `/api/sandbox/exec` | capabilities/usage/snapshots; run a command |
 
-UI tabs: Chat (prompt, live tool steps, approval/undo, stop), Runs (manifest +
-trace table), Evals (cases and checks), SIM (problem → attempts, aliases,
-`carriedFrom`), Sandbox, Provider. The Chat tab's session picker resumes any
+UI tabs: Chat (prompt, live tool steps, token/cost summary, approval/undo,
+stop), Runs (manifest + trace table), Evals (cases and checks), SIM (aggregate
+accepted/fixed/missed metrics plus problem → attempts, aliases, `carriedFrom`),
+Sandbox, Provider. The Chat tab's session picker resumes any
 stored session; the selected id survives a page reload. A stored key is never
 sent back to the page.
 
@@ -566,7 +571,10 @@ xtask via crates/xtask   narrated stages
 - Chat runs are synchronous inside the loop. The web UI streams steps and can
   cancel between tool calls; the native window shows the final report and can
   cancel between tool calls. Token-by-token streaming is not implemented.
-  It edits the repository you start it in.
+  It edits the repository you start it in. A daemon restart does not resume an
+  interrupted turn; it preserves the record and asks you to rerun.
+- Per-turn token counts and an approximate list-price cost are shown; a hard
+  dollar quota and session-wide spend ledger are not enforced yet.
 - The session SIM is a work ledger in the SIM shape (domain `interactive`), not
   the paper's harness-editing evidence. Harness rounds are the paper path.
 - The eval suite is scripted for `sim_harn eval`; `sim_harn improve` evaluates
@@ -575,16 +583,21 @@ xtask via crates/xtask   narrated stages
 - A real provider was exercised on this host for chat and `improve` (model
   eval and proposer); no hosted benchmark was run, so the reported scores are
   local-suite scores only.
+- Command approval grants match a token-boundary prefix and reject shell
+  composition after the grant (`git push` does not approve `git push; rm`).
+  A whole-tool grant such as `shell` is intentionally broader.
 - The daemon binds loopback and requires a per-process POST token, but that is
   CSRF protection, not user authentication. Any local process that can reach the
   port can fetch the token; do not expose it on a network interface.
 - The tool guard is a policy layer, not an OS sandbox. It runs before tools and
   again inside `tool-serve`; the shell sandbox still depends on bubblewrap
   capabilities, and `Restricted` means exactly that.
-- Chat session JSON and trace records are scrubbed with built-in credential
-  patterns and the bundle's redaction patterns before they are written.
-  `report.json` and raw tool output that another consumer copies elsewhere may
-  still contain secrets; redaction also covers model context and arguments.
+- Chat session JSON, trace records, and the run report are scrubbed with
+  built-in credential patterns and the bundle's redaction patterns before they
+  are written. Raw tool output copied elsewhere by another consumer may still
+  contain secrets; redaction also covers model context and arguments.
+- MCP is not implemented yet; `glob`/`grep` are the first core-tool expansion
+  beyond the original six built-ins.
 - The native desktop was visually checked on this host; Ubuntu, Fedora,
   Arch/CachyOS support is a packaging claim (GTK3 headers, XDG paths), not a
   tested distro matrix.

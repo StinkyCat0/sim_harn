@@ -232,6 +232,12 @@ function renderOutcomeMeta(container, outcome) {
   if (outcome.status) bits.push(status(outcome.status !== "failed", outcome.status));
   if (outcome.turns !== undefined) bits.push(`turns ${outcome.turns}`);
   if (outcome.toolCalls !== undefined) bits.push(`tools ${outcome.toolCalls}`);
+  if (outcome.tokensIn !== undefined || outcome.tokensOut !== undefined) {
+    bits.push(`${outcome.tokensIn || 0} in / ${outcome.tokensOut || 0} out tokens`);
+  }
+  if (Number.isFinite(outcome.estimatedCostUsd) && outcome.estimatedCostUsd > 0) {
+    bits.push(`~$${outcome.estimatedCostUsd.toFixed(4)}`);
+  }
   if (outcome.durationMs !== undefined) bits.push(`${outcome.durationMs} ms`);
   if (outcome.blocked) bits.push(`${outcome.blocked} blocked`);
   if (outcome.approvalsRequired) bits.push(`${outcome.approvalsRequired} approval(s)`);
@@ -573,7 +579,10 @@ for (const button of document.querySelectorAll("#tabs button")) {
     if (button.dataset.tab === "evals") loadEvals();
     if (button.dataset.tab === "sandbox") loadSandbox();
     if (button.dataset.tab === "provider") loadProvider();
-    if (button.dataset.tab === "sim") loadSim();
+    if (button.dataset.tab === "sim") {
+      loadSimSummary();
+      loadSim();
+    }
     if (button.dataset.tab === "chat") {
       loadHarnesses();
       loadSessions();
@@ -715,6 +724,32 @@ async function selectEval(id) {
 }
 
 /* SIM */
+async function loadSimSummary() {
+  try {
+    const summary = await api("/api/sim/summary");
+    if (!summary.records) {
+      $("#sim-summary").innerHTML =
+        `<span class="muted">No SIM ledgers yet. Run a chat turn or a harness-improvement round to start measuring.</span>`;
+      return;
+    }
+    const domains = (summary.domains || []).map(escapeHtml).join(", ") || "—";
+    $("#sim-summary").innerHTML = `
+      <div class="row">
+        <span class="badge">${summary.records} ledgers</span>
+        <span class="badge">${summary.problems} problems</span>
+        <span class="badge">${summary.attempts} attempts</span>
+        <span class="badge">${summary.accepted} accepted</span>
+        <span class="badge">${summary.acceptedPassRate.toFixed(1)}% accepted pass rate</span>
+      </div>
+      <p class="small muted">
+        Accepted SIM edits fixed <strong>${summary.fixed}</strong> predicted cases and missed
+        <strong>${summary.missed}</strong>; domains: ${domains}.
+      </p>`;
+  } catch (error) {
+    $("#sim-summary").textContent = `SIM summary: ${error.message}`;
+  }
+}
+
 async function loadSim() {
   const run = $("#sim-run").value.trim();
   if (!run) {

@@ -40,7 +40,7 @@ USAGE
   sim_harn chat [--harness <name>] [--session <id>]
   sim_harn run --task <text> --harness <path> [--policy scripted|model]
                [--split none|evolve|heldOut] [--workspace <dir>]
-  sim_harn eval --split evolve|heldOut
+  sim_harn eval --split evolve|heldOut [--policy scripted|model]
   sim_harn improve --harness <path> [--rounds <n>] [--k <n>]
                    [--split evolve|heldOut] [--selector model|rule]
                    [--run <runId>] [--sim <path>]
@@ -637,11 +637,33 @@ fn eval(args: &[String]) -> ExitCode {
             return ExitCode::from(USING_USAGE);
         }
     };
+    let policy = flag(args, "--policy").unwrap_or("scripted");
+    if !matches!(policy, "scripted" | "model") {
+        eprintln!("sim_harn eval: --policy must be scripted or model");
+        return ExitCode::from(USING_USAGE);
+    }
     let root = match cwd() {
         Ok(root) => root,
         Err(code) => return code,
     };
-    match harness_eval::run_split(&root, split, &harness_eval::ScriptedCases) {
+    let report = if policy == "model" {
+        let Some(resolved) = harness_provider::resolve() else {
+            eprintln!("sim_harn eval: no provider configured");
+            return ExitCode::from(RUN_FAILED);
+        };
+        println!("model eval: this uses the provider and costs tokens");
+        harness_eval::run_split_with_harness(
+            &root,
+            split,
+            Some(&root.join("harness").join("coding-default")),
+            &ModelCases {
+                config: resolved.config,
+            },
+        )
+    } else {
+        harness_eval::run_split(&root, split, &harness_eval::ScriptedCases)
+    };
+    match report {
         Ok(report) => {
             println!(
                 "{}/{}  score {:.2}",

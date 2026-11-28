@@ -108,6 +108,8 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
     let mut turn: u32 = 0;
     let mut records: Vec<StepRecord> = Vec::new();
     let mut total_tokens: u32 = 0;
+    let mut tokens_in_total: u32 = 0;
+    let mut tokens_out_total: u32 = 0;
     let mut tool_calls: u32 = 0;
     let mut blocked: u32 = 0;
     let mut approvals_required: u32 = 0;
@@ -245,6 +247,8 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     None => (plan.used_tokens, estimated),
                 };
                 total_tokens = total_tokens.saturating_add(tokens);
+                tokens_in_total = tokens_in_total.saturating_add(tokens_in);
+                tokens_out_total = tokens_out_total.saturating_add(tokens);
                 push_event(
                     &mut events,
                     &mut next_seq,
@@ -561,6 +565,8 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     None => (plan.used_tokens, estimated),
                 };
                 total_tokens = total_tokens.saturating_add(tokens);
+                tokens_in_total = tokens_in_total.saturating_add(tokens_in);
+                tokens_out_total = tokens_out_total.saturating_add(tokens);
                 push_event(
                     &mut events,
                     &mut next_seq,
@@ -648,7 +654,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         None => (status, reason),
     };
 
-    RunReport {
+    let mut report = RunReport {
         run_id: ctx.run_id.clone(),
         status,
         reason,
@@ -656,6 +662,8 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         tool_calls,
         tokens: final_plan.used_tokens.max(last_used),
         total_tokens,
+        tokens_in: tokens_in_total,
+        tokens_out: tokens_out_total,
         duration_ms,
         final_text,
         steps: records,
@@ -666,7 +674,9 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         verifications,
         trace_path: ctx.trace.path().to_path_buf(),
         transcript: events,
-    }
+    };
+    report.redact_secrets(&ctx.redact_patterns);
+    report
 }
 
 fn write_trace(ctx: &mut RunContext, record: TraceRecord, step: &mut u32) -> Result<(), String> {
@@ -754,6 +764,8 @@ fn report_without_trace(
         tool_calls: 0,
         tokens: 0,
         total_tokens: 0,
+        tokens_in: 0,
+        tokens_out: 0,
         duration_ms: started.elapsed().as_millis() as u64,
         final_text: None,
         steps: Vec::new(),

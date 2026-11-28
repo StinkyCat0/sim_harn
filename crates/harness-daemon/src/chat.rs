@@ -65,6 +65,10 @@ pub struct ChatOutcome {
     pub turns: u32,
     pub tool_calls: u32,
     pub duration_ms: u64,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    /// Approximate list-price cost for this turn; `0.0` for local/unknown models.
+    pub estimated_cost_usd: f64,
     pub blocked: u32,
     pub approvals_required: u32,
     pub trace_path: String,
@@ -366,6 +370,9 @@ pub fn chat_once_with(
         turns: report.turns,
         tool_calls: report.tool_calls,
         duration_ms: report.duration_ms,
+        tokens_in: report.tokens_in,
+        tokens_out: report.tokens_out,
+        estimated_cost_usd: estimate_cost_usd(&label.model, report.tokens_in, report.tokens_out),
         blocked: report.blocked,
         approvals_required: report.approvals_required,
         trace_path: report.trace_path.display().to_string(),
@@ -686,8 +693,19 @@ pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
 
 /// Grant a tool name or command prefix for the rest of the session. The grant
 /// is stored on the session and appended to `.sim_harn/approvals.jsonl`.
+fn lock_session(root: &Path, id: &str) -> Result<crate::lock::FileLock, ChatError> {
+    crate::lock::session_lock(root, id).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            ChatError::Busy(format!("session `{id}` is running in another client"))
+        } else {
+            ChatError::Io(error.to_string())
+        }
+    })
+}
+
 pub fn approve_session(root: &Path, session: &str, prefix: &str) -> Result<Vec<String>, ChatError> {
     let id = validate_session_id(session)?;
+    let _lock = lock_session(root, &id)?;
     let prefix = prefix.trim();
     if prefix.is_empty() {
         return Err(ChatError::BadRequest(
@@ -718,6 +736,7 @@ pub fn approve_session(root: &Path, session: &str, prefix: &str) -> Result<Vec<S
 /// id.
 pub fn undo_session(root: &Path, session: &str) -> Result<String, ChatError> {
     let id = validate_session_id(session)?;
+    let _lock = lock_session(root, &id)?;
     let mut state = read_session(root, &id)?;
     let snapshot = state
         .snapshot
@@ -745,6 +764,24 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), ChatErro
         .map_err(|error| ChatError::Internal(error.to_string()))?;
     std::fs::write(run_dir.join("manifest.json"), bytes)?;
     Ok(())
+}
+
+fn estimate_cost_usd(model: &str, tokens_in: u32, tokens_out: u32) -> f64 {
+    let model = model.to_ascii_lowercase();
+    let (input, output) = if model.contains("deepseek") {
+        (0.27, 1.10)
+    } else if model.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if model.contains("gpt-4o") {
+        (2.50, 10.00)
+    } else if model.contains("claude") {
+        (3.00, 15.00)
+    } else if model.contains("gemini") {
+        (1.25, 5.00)
+    } else {
+        (0.0, 0.0)
+    };
+    (f64::from(tokens_in) * input + f64::from(tokens_out) * output) / 1_000_000.0
 }
 
 fn policy_label(kind: ProviderKind, model: &str) -> PolicyRef {
