@@ -39,12 +39,12 @@ impl Proposer for ModelProposer {
 
 pub fn parse_candidates(text: &str) -> Result<Vec<Candidate>, ProposerError> {
     let trimmed = text.trim();
-    let start = trimmed.find('{').ok_or_else(|| {
-        ProposerError::new("model reply contains no JSON object")
-    })?;
-    let end = trimmed.rfind('}').ok_or_else(|| {
-        ProposerError::new("model reply contains no closing brace")
-    })?;
+    let start = trimmed
+        .find('{')
+        .ok_or_else(|| ProposerError::new("model reply contains no JSON object"))?;
+    let end = trimmed
+        .rfind('}')
+        .ok_or_else(|| ProposerError::new("model reply contains no closing brace"))?;
     let value: serde_json::Value = serde_json::from_str(&trimmed[start..=end])
         .map_err(|error| ProposerError::new(format!("candidate JSON: {error}")))?;
     let candidates = value

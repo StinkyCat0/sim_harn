@@ -298,17 +298,9 @@ name = "harness-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
- "harness-artifact",
- "harness-context",
- "harness-core",
- "harness-eval",
- "harness-guard",
- "harness-loop",
- "harness-protocol",
  "harness-provider",
  "harness-sandbox",
  "harness-schema",
- "harness-sim",
  "harness-tools",
  "serde",
  "serde_json",

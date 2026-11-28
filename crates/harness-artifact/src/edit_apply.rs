@@ -133,14 +133,10 @@ mod tests {
                 path: "prompts/extra.md".into(),
                 op: EditOp::Create,
                 content: Some("x".into()),
-            },
-            ],
+            }],
             &dir.join("candidate3"),
         );
-        assert!(matches!(
-            outside_surface,
-            Err(ArtifactError::UnsafePath(_))
-        ));
+        assert!(matches!(outside_surface, Err(ArtifactError::UnsafePath(_))));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

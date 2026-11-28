@@ -101,7 +101,10 @@ mod tests {
         {
             let mut log = EventLog::open_with_clock(&path, Arc::new(clock)).unwrap();
             assert_eq!(log.append(Event::User { text: "a".into() }).unwrap(), 1);
-            assert_eq!(log.append(Event::Assistant { text: "b".into() }).unwrap(), 2);
+            assert_eq!(
+                log.append(Event::Assistant { text: "b".into() }).unwrap(),
+                2
+            );
             assert_eq!(log.append(Event::User { text: "c".into() }).unwrap(), 3);
         }
         let reopened = EventLog::open(&path).unwrap();

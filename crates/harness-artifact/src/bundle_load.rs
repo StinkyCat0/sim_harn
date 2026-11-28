@@ -34,13 +34,12 @@ impl From<std::io::Error> for ArtifactError {
 }
 
 pub fn load(root: &Path) -> Result<HarnessBundle, ArtifactError> {
-    let root = root.canonicalize().map_err(|error| {
-        ArtifactError::Io(format!("{}: {error}", root.display()))
-    })?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| ArtifactError::Io(format!("{}: {error}", root.display())))?;
     let path = root.join(HARNESS_FILE);
-    let text = std::fs::read_to_string(&path).map_err(|error| {
-        ArtifactError::Io(format!("{}: {error}", path.display()))
-    })?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| ArtifactError::Io(format!("{}: {error}", path.display())))?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| ArtifactError::Invalid(format!("{}: {error}", path.display())))?;
     let schema = schema_document::document("harness/harness-bundle.schema.json")

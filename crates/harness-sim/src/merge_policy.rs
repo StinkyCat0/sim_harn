@@ -1,9 +1,7 @@
 //! Merge policy: name matching is trimmed; explicit ids that collide become
 //! aliases; otherwise the ledger mints `P<nextId>` and bumps it.
 
-use harness_schema::{
-    Attempt, CaseId, Problem, ProblemId, Provenance, SimRecord,
-};
+use harness_schema::{Attempt, CaseId, Problem, ProblemId, Provenance, SimRecord};
 
 use crate::prediction_check::attempt_id;
 use crate::problem_entry;
@@ -186,7 +184,11 @@ mod tests {
             append_attempt(&mut record, &proposal("premature completion", Some("P7"))).unwrap();
         assert_eq!(explicit.problem_id.as_str(), "P1");
         assert_eq!(
-            record.aliases.get(&ProblemId::parse("P7").unwrap()).unwrap().as_str(),
+            record
+                .aliases
+                .get(&ProblemId::parse("P7").unwrap())
+                .unwrap()
+                .as_str(),
             "P1"
         );
         assert_eq!(record.problems.len(), 1);

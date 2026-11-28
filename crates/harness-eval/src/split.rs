@@ -36,17 +36,18 @@ pub struct SplitFile {
 }
 
 pub fn load(project_root: &Path, split: SplitName) -> std::io::Result<Vec<CaseId>> {
-    let path = project_root
-        .join("evals")
-        .join("splits")
-        .join(split.file());
+    let path = project_root.join("evals").join("splits").join(split.file());
     let text = std::fs::read_to_string(&path)?;
     let manifest: SplitFile = serde_json::from_str(&text)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     if manifest.v != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{}: unsupported split version {}", path.display(), manifest.v),
+            format!(
+                "{}: unsupported split version {}",
+                path.display(),
+                manifest.v
+            ),
         ));
     }
     Ok(manifest.cases)

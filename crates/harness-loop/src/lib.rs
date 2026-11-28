@@ -23,4 +23,3 @@ pub use verification::Verification;
 
 #[cfg(test)]
 mod tests;
-

@@ -9,9 +9,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use harness_core::{Config, Event, LoggedEvent, Seq};
-use harness_schema::{
-    Fate, HarnessDigest, PlanStats, Priority, RunId, Source,
-};
+use harness_schema::{Fate, HarnessDigest, PlanStats, Priority, RunId, Source};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -128,7 +126,8 @@ pub fn compile_at(events: &[LoggedEvent], cfg: &Config, head: &PlanHead) -> Plan
         ));
     }
 
-    let by_seq: HashMap<Seq, &LoggedEvent> = events.iter().map(|event| (event.seq, event)).collect();
+    let by_seq: HashMap<Seq, &LoggedEvent> =
+        events.iter().map(|event| (event.seq, event)).collect();
 
     // Summaries first, in recorded order. A pinned step inside a span
     // invalidates that record: the step and its neighbours return verbatim
@@ -311,9 +310,13 @@ pub fn summary_id(covers: &[Seq]) -> String {
 fn segment_for(logged: &LoggedEvent) -> Option<Segment> {
     let seq = logged.seq;
     Some(match &logged.event {
-        Event::User { text } => {
-            Segment::new(format!("ev:{seq}"), Source::User, "user", text, Priority::Normal)
-        }
+        Event::User { text } => Segment::new(
+            format!("ev:{seq}"),
+            Source::User,
+            "user",
+            text,
+            Priority::Normal,
+        ),
         Event::Assistant { text } => Segment::new(
             format!("ev:{seq}"),
             Source::Assistant,
@@ -348,7 +351,13 @@ fn segment_for(logged: &LoggedEvent) -> Option<Segment> {
             } else {
                 format!("memory · {}", tags.join(", "))
             };
-            Segment::new(format!("ev:{seq}"), Source::Memo, label, text, Priority::Normal)
+            Segment::new(
+                format!("ev:{seq}"),
+                Source::Memo,
+                label,
+                text,
+                Priority::Normal,
+            )
         }
         Event::Compact { .. } => return None,
     })
@@ -503,7 +512,12 @@ mod tests {
             .iter()
             .filter(|segment| segment.priority == Priority::Pinned)
         {
-            assert!(segment.included(), "{} was {:?}", segment.label, segment.fate);
+            assert!(
+                segment.included(),
+                "{} was {:?}",
+                segment.label,
+                segment.fate
+            );
         }
     }
 
@@ -635,7 +649,12 @@ mod tests {
         let encoded = serde_json::to_value(&plan).expect("plan serializes");
         let schema = schema_document::document("harness/context-plan.schema.json").unwrap();
         validate(&schema, &encoded).unwrap_or_else(|errors| panic!("{errors:?}\n{encoded}"));
-        assert!(encoded.get("prompt").is_none(), "prompt bytes stay off the wire");
-        assert!(encoded["segments"].as_array().unwrap()[0].get("text").is_none());
+        assert!(
+            encoded.get("prompt").is_none(),
+            "prompt bytes stay off the wire"
+        );
+        assert!(encoded["segments"].as_array().unwrap()[0]
+            .get("text")
+            .is_none());
     }
 }

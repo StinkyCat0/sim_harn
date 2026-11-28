@@ -34,13 +34,7 @@ pub fn run_split(
         let case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
         let run_id = new_run_id();
         let policy = policies.for_case(&case);
-        let outcome = case_runner::run_case(
-            project_root,
-            &case,
-            &run_id,
-            index as u64,
-            policy,
-        )?;
+        let outcome = case_runner::run_case(project_root, &case, &run_id, index as u64, policy)?;
         cases.push(outcome.result);
     }
 

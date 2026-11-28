@@ -70,8 +70,7 @@ pub fn truncate_middle(text: &str, max: u32) -> String {
         let head = prefix_fit(text, head_budget);
         let tail = suffix_fit(text, tail_budget);
         let omitted = original.saturating_sub(count(head) + count(tail));
-        let out =
-            format!("{head}\n… [{omitted} tokens omitted, truncated to {max}] …\n{tail}");
+        let out = format!("{head}\n… [{omitted} tokens omitted, truncated to {max}] …\n{tail}");
         if count(&out) <= max {
             return out;
         }

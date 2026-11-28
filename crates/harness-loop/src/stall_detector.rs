@@ -9,7 +9,12 @@ pub struct StallDetector {
 impl StallDetector {
     /// Returns the repeat count when the threshold is crossed. A different
     /// call resets the count to one.
-    pub fn observe(&mut self, tool: &str, arguments: &serde_json::Value, threshold: u32) -> Option<u32> {
+    pub fn observe(
+        &mut self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        threshold: u32,
+    ) -> Option<u32> {
         let key = format!("{tool}:{arguments}");
         if key == self.last {
             self.repeats += 1;
@@ -35,8 +40,14 @@ mod tests {
             detector.observe("list_dir", &json!({"path": "."}), 3),
             Some(3)
         );
-        assert_eq!(detector.observe("list_dir", &json!({"path": ".."}), 3), None);
-        assert_eq!(detector.observe("list_dir", &json!({"path": ".."}), 3), None);
+        assert_eq!(
+            detector.observe("list_dir", &json!({"path": ".."}), 3),
+            None
+        );
+        assert_eq!(
+            detector.observe("list_dir", &json!({"path": ".."}), 3),
+            None
+        );
         assert_eq!(
             detector.observe("list_dir", &json!({"path": ".."}), 3),
             Some(3)

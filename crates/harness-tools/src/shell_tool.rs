@@ -31,11 +31,7 @@ pub fn run(
     }
     let timeout = args.int_or("timeout_s", 30).clamp(1, 120);
 
-    let exec = sandbox.run_in(
-        command,
-        Some(&cwd),
-        Some(Duration::from_secs(timeout)),
-    );
+    let exec = sandbox.run_in(command, Some(&cwd), Some(Duration::from_secs(timeout)));
 
     if let Some(error) = exec.error {
         return Err(ToolFailure::Failed { message: error });
@@ -48,7 +44,10 @@ pub fn run(
         .exit
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".into());
-    let mut out = format!("exit={status} in {} ms · {}", exec.duration_ms, exec.backend);
+    let mut out = format!(
+        "exit={status} in {} ms · {}",
+        exec.duration_ms, exec.backend
+    );
     if exec.over_quota {
         out.push_str(&format!(
             "\nwarning: workspace is {} bytes, over quota",

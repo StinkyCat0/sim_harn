@@ -4,15 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use harness_schema::{
-    BundleId, CaseId, FileEdit, HarnessDigest, PolicyRef, ProblemId, RunId,
-};
+use harness_schema::{BundleId, CaseId, FileEdit, HarnessDigest, PolicyRef, ProblemId, RunId};
 
 use crate::continue_run::continue_run;
 use crate::proposer::{Candidate, Feedback};
-use crate::round::{
-    now_ms, run_round, Evaluator, RoundConfig, RoundEval, RoundError,
-};
+use crate::round::{now_ms, run_round, Evaluator, RoundConfig, RoundError, RoundEval};
 use crate::scripted_proposer::ScriptedProposer;
 use crate::selector::RuleSelector;
 
@@ -42,10 +38,7 @@ fn temp_project(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "sim-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("sim-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

@@ -15,11 +15,6 @@ impl ScriptedProposer {
 
 impl Proposer for ScriptedProposer {
     fn propose(&self, context: &ProposeContext<'_>) -> Result<Vec<Candidate>, ProposerError> {
-        Ok(self
-            .candidates
-            .iter()
-            .take(context.k)
-            .cloned()
-            .collect())
+        Ok(self.candidates.iter().take(context.k).cloned().collect())
     }
 }

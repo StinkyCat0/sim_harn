@@ -27,8 +27,8 @@ pub fn write(path: &Path, manifest: &EditManifest) -> Result<(), RecordError> {
 pub fn read(path: &Path) -> Result<EditManifest, RecordError> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| RecordError::Io(format!("{}: {error}", path.display())))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| RecordError::Parse {
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| RecordError::Parse {
             file: path.display().to_string(),
             message: error.to_string(),
         })?;

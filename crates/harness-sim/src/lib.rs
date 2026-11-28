@@ -17,9 +17,7 @@ pub use continue_run::{continue_run, sim_path_for};
 pub use merge_policy::{append_attempt, AttemptProposal, MergeError, MergeOutcome};
 pub use model_proposer::ModelProposer;
 pub use prediction_check::{check as check_prediction, Prediction};
-pub use proposer::{
-    Candidate, Feedback, ProposeContext, Proposer, ProposerError, RoundSummary,
-};
+pub use proposer::{Candidate, Feedback, ProposeContext, Proposer, ProposerError, RoundSummary};
 pub use record_io::{load as load_record, save_atomic as save_record, RecordError};
 pub use round::{
     default_selector, run_round, CandidateOutcome, EvalSuiteEvaluator, Evaluator, RoundConfig,

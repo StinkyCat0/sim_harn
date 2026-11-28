@@ -22,11 +22,7 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
 }
 
 /// Create the seed bundle for `init`: three files, schema-valid, digestible.
-pub fn init_bundle(
-    state_root: &Path,
-    id: &BundleId,
-    domain: &str,
-) -> std::io::Result<PathBuf> {
+pub fn init_bundle(state_root: &Path, id: &BundleId, domain: &str) -> std::io::Result<PathBuf> {
     let root = state_root.join("harness").join(id.as_str());
     ensure_layout(&root)?;
     let bundle = harness_schema::HarnessBundle {

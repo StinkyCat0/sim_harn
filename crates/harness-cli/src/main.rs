@@ -1,16 +1,62 @@
-//! `sim_harn` — the harness binary. M0 only answers `--help`; M6 adds the
-//! commands. Exit codes are part of the contract: 0 ok, 2 usage, 3 run failed,
-//! 4 guard denied, 5 approval required.
+//! `sim_harn` — init, run, eval, inspect, SIM, providers, tool server, daemon.
+//! Exit codes: 0 ok, 2 usage, 3 run failed, 4 guard denied, 5 approval
+//! required.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use harness_core::{Clock, Config, StatePaths, SystemClock};
+use harness_eval::SplitName;
+use harness_loop::RunContext;
+use harness_provider::ProviderConfig;
+use harness_schema::{
+    schema_document, validate, Budget, BundleId, PolicyRef, RunId, RunManifest, RunStatus,
+    SimRecord, Split,
+};
+
+// A closed pipe (`sim_harn inspect <run> | head`) is not a harness failure.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 const HELP: &str = "\
 sim_harn — a verbose coding-agent harness
 
 USAGE
-  sim_harn --help
-  sim_harn tool-serve --provider echo
+  sim_harn init [--id <bundleId>] [--domain <domain>]
+  sim_harn run --task <text> --harness <path> [--policy scripted|model]
+               [--split none|evolve|heldOut] [--workspace <dir>]
+  sim_harn eval --split evolve|heldOut
+  sim_harn inspect <runId>
+  sim_harn sim show <runId>
+  sim_harn sim continue --from <runId> --harness <path> --domain <domain>
+  sim_harn provider show|test|set [flags]
+  sim_harn tool-serve --provider builtin|echo
+  sim_harn serve
+  sim_harn desktop
+
+ENV
+  SIM_HARN_PORT          serve port (default 7411)
+  SIM_HARN_BROWSER       browser command for desktop mode
+  OPENAI_API_KEY         openai preset key
+  DEEPSEEK_API_KEY       deepseek preset key
+  ANTHROPIC_API_KEY      anthropic preset key
 ";
+
+const USING_USAGE: u8 = 2;
+const RUN_FAILED: u8 = 3;
+const GUARD_DENIED: u8 = 4;
+const APPROVAL_REQUIRED: u8 = 5;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,37 +65,310 @@ fn main() -> ExitCode {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
-        Some("tool-serve") => tool_serve(&args[1..]),
+        Some("init") => init(&args[1..]),
+        Some("run") => run(&args[1..]),
         Some("eval") => eval(&args[1..]),
+        Some("inspect") => inspect(&args[1..]),
+        Some("sim") => sim(&args[1..]),
+        Some("provider") => provider(&args[1..]),
+        Some("tool-serve") => tool_serve(&args[1..]),
+        Some("serve") => daemon_serve(),
+        Some("desktop") => daemon_desktop(),
         Some(other) => {
             eprintln!("sim_harn: unknown argument `{other}`\n");
             print!("{HELP}");
-            ExitCode::from(2)
+            ExitCode::from(USING_USAGE)
         }
     }
 }
 
-/// Run one split with the deterministic scripted suite and print the score.
-fn eval(args: &[String]) -> ExitCode {
-    let split = args
-        .windows(2)
-        .find(|pair| pair[0] == "--split")
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
         .map(|pair| pair[1].as_str())
-        .unwrap_or("evolve");
-    let split = match split {
-        "evolve" => harness_eval::SplitName::Evolve,
-        "heldout" | "heldOut" => harness_eval::SplitName::HeldOut,
-        other => {
-            eprintln!("sim_harn eval: unknown split `{other}` (evolve, heldOut)");
-            return ExitCode::from(2);
+}
+
+fn cwd() -> Result<PathBuf, ExitCode> {
+    std::env::current_dir().map_err(|error| {
+        eprintln!("sim_harn: {error}");
+        ExitCode::from(RUN_FAILED)
+    })
+}
+
+fn init(args: &[String]) -> ExitCode {
+    let id = flag(args, "--id").unwrap_or("coding-default");
+    let domain = flag(args, "--domain").unwrap_or("coding_source");
+    let Ok(id) = BundleId::parse(id) else {
+        eprintln!("sim_harn init: invalid bundle id `{id}`");
+        return ExitCode::from(USING_USAGE);
+    };
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match harness_artifact::bundle_layout::init_bundle(&root, &id, domain) {
+        Ok(path) => match harness_artifact::digest_bundle(&path) {
+            Ok(digest) => {
+                println!("{}  {}", path.display(), digest);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("sim_harn init: {error}");
+                ExitCode::from(RUN_FAILED)
+            }
+        },
+        Err(error) => {
+            eprintln!("sim_harn init: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn split_from(raw: &str) -> Option<Split> {
+    match raw {
+        "none" => Some(Split::None),
+        "evolve" => Some(Split::Evolve),
+        "heldOut" | "heldout" => Some(Split::HeldOut),
+        _ => None,
+    }
+}
+
+fn policy_label(kind: harness_provider::ProviderKind, model: &str) -> PolicyRef {
+    let provider = match kind {
+        harness_provider::ProviderKind::OpenAi => "openai",
+        harness_provider::ProviderKind::Anthropic => "anthropic",
+        harness_provider::ProviderKind::Gemini => "gemini",
+    };
+    PolicyRef {
+        provider: provider.to_string(),
+        model: model.to_string(),
+    }
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let Some(task) = flag(args, "--task") else {
+        eprintln!("sim_harn run: --task is required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let Some(harness_path) = flag(args, "--harness") else {
+        eprintln!("sim_harn run: --harness is required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let split = match split_from(flag(args, "--split").unwrap_or("none")) {
+        Some(split) => split,
+        None => {
+            eprintln!("sim_harn run: --split must be none, evolve, or heldOut");
+            return ExitCode::from(USING_USAGE);
         }
     };
-    let root = match std::env::current_dir() {
-        Ok(root) => root,
+    let policy_kind = flag(args, "--policy").unwrap_or("scripted");
+    if !matches!(policy_kind, "scripted" | "model") {
+        eprintln!("sim_harn run: --policy must be scripted or model");
+        return ExitCode::from(USING_USAGE);
+    }
+    let workspace = match flag(args, "--workspace") {
+        Some(path) => PathBuf::from(path),
+        None => match cwd() {
+            Ok(root) => root,
+            Err(code) => return code,
+        },
+    };
+    let harness = PathBuf::from(harness_path);
+    let bundle = match harness_artifact::load(&harness) {
+        Ok(bundle) => bundle,
         Err(error) => {
-            eprintln!("sim_harn eval: {error}");
-            return ExitCode::from(3);
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(USING_USAGE);
         }
+    };
+    let system_prompt = match harness_artifact::prompt(&harness, &bundle.prompt_policy.system_file)
+    {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    let digest = match harness_artifact::digest_bundle(&harness) {
+        Ok(digest) => digest,
+        Err(error) => {
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+
+    let run_id = harness_eval::suite::new_run_id();
+    let paths = StatePaths::new(&workspace);
+    if let Err(error) = paths.ensure() {
+        eprintln!("sim_harn run: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+    let run_dir = paths.run_dir(run_id.as_str());
+    let dispatcher = match harness_tools::BuiltinProvider::new(&workspace) {
+        Ok(provider) => provider,
+        Err(error) => {
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let sandbox = dispatcher.sandbox_arc();
+
+    let model_config = if policy_kind == "model" {
+        match harness_provider::resolve() {
+            Some(resolved) => Some(resolved.config),
+            None => {
+                eprintln!(
+                    "sim_harn run: no model configured (provider.json or OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY)"
+                );
+                return ExitCode::from(RUN_FAILED);
+            }
+        }
+    } else {
+        None
+    };
+    let label = match &model_config {
+        Some(config) => policy_label(config.kind, &config.model),
+        None => PolicyRef {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+        },
+    };
+
+    let mut ctx = match RunContext::new(
+        run_id.clone(),
+        workspace.clone(),
+        Box::new(dispatcher),
+        sandbox,
+        Arc::new(SystemClock) as Arc<dyn Clock>,
+        &run_dir,
+        label.clone(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    ctx.config = Config {
+        system_prompt,
+        budget_tokens: 4096,
+        reserve_tokens: 256,
+        max_tool_tokens: 1200,
+        summarize_batch: 6,
+        summary_max_tokens: 220,
+        keep_recent: 4,
+        ..Config::default()
+    };
+    ctx.budget = Budget {
+        max_turns: flag(args, "--max-turns")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(12),
+        ..Budget::default()
+    };
+    ctx.domain = bundle.domain.clone();
+    ctx.benchmark = "local_coding_v1".into();
+
+    let manifest = RunManifest {
+        v: 1,
+        run_id: run_id.clone(),
+        created_at: now_ms(),
+        task: task.to_string(),
+        domain: bundle.domain.clone(),
+        benchmark: "local_coding_v1".into(),
+        split,
+        policy: label,
+        harness_digest: digest,
+        budget: ctx.budget.clone(),
+        workspace_root: workspace.display().to_string(),
+        parent_run_id: None,
+        sim_path: Some(
+            harness_sim::sim_path_for(&workspace, &run_id)
+                .display()
+                .to_string(),
+        ),
+    };
+    if let Err(error) = write_manifest(&run_dir, &manifest) {
+        eprintln!("sim_harn run: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+    let sim_path = harness_sim::sim_path_for(&workspace, &run_id);
+    if !sim_path.exists() {
+        if let Err(error) = harness_sim::save_record(&sim_path, &SimRecord::empty()) {
+            eprintln!("sim_harn run: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    }
+
+    let mut policy: Box<dyn harness_loop::Policy> = match model_config {
+        Some(config) => Box::new(harness_loop::ModelPolicy::new(config)),
+        None => Box::new(
+            harness_loop::ScriptedPolicy::new(vec![
+                harness_loop::PolicyAction::Call {
+                    tool: "list_dir".into(),
+                    arguments: serde_json::json!({"path": ".", "depth": 1}),
+                },
+                harness_loop::PolicyAction::Stop {
+                    reason: "scripted run complete".into(),
+                },
+            ])
+            .closing("scripted run complete"),
+        ),
+    };
+    let report = harness_loop::run_loop(task, &mut ctx, policy.as_mut());
+
+    let report_path = run_dir.join("report.json");
+    if let Ok(encoded) = serde_json::to_vec_pretty(&report) {
+        let _ = std::fs::write(&report_path, encoded);
+    }
+    println!(
+        "{}  status={}  turns={}  tools={}  trace={}",
+        report.run_id,
+        serde_json::to_value(report.status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{:?}", report.status)),
+        report.turns,
+        report.tool_calls,
+        report.trace_path.display()
+    );
+    println!("{}", report.reason);
+
+    if report.status == RunStatus::Error {
+        ExitCode::from(RUN_FAILED)
+    } else if report.approvals_required > 0 {
+        ExitCode::from(APPROVAL_REQUIRED)
+    } else if report.blocked > 0 {
+        ExitCode::from(GUARD_DENIED)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), String> {
+    std::fs::create_dir_all(run_dir).map_err(|error| error.to_string())?;
+    let value = serde_json::to_value(manifest).map_err(|error| error.to_string())?;
+    let schema =
+        schema_document::document("harness/run-manifest.schema.json").expect("run manifest schema");
+    if let Err(errors) = validate(&schema, &value) {
+        return Err(format!("run manifest: {errors:?}"));
+    }
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| error.to_string())?;
+    std::fs::write(run_dir.join("manifest.json"), bytes).map_err(|error| error.to_string())
+}
+
+fn eval(args: &[String]) -> ExitCode {
+    let split = flag(args, "--split").unwrap_or("evolve");
+    let split = match split {
+        "evolve" => SplitName::Evolve,
+        "heldout" | "heldOut" => SplitName::HeldOut,
+        other => {
+            eprintln!("sim_harn eval: unknown split `{other}`");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
     };
     match harness_eval::run_split(&root, split, &harness_eval::ScriptedCases) {
         Ok(report) => {
@@ -60,40 +379,374 @@ fn eval(args: &[String]) -> ExitCode {
             if report.passed == report.total {
                 ExitCode::SUCCESS
             } else {
-                ExitCode::from(3)
+                ExitCode::from(RUN_FAILED)
             }
         }
         Err(error) => {
             eprintln!("sim_harn eval: {error}");
-            ExitCode::from(3)
+            ExitCode::from(RUN_FAILED)
         }
     }
 }
 
-/// Serve HMP on stdin/stdout. stdout is protocol only; this function never
-/// prints there.
-fn tool_serve(args: &[String]) -> ExitCode {
-    let provider = args
-        .windows(2)
-        .find(|pair| pair[0] == "--provider")
-        .map(|pair| pair[1].as_str())
-        .unwrap_or("echo");
-    match provider {
-        "echo" => {
-            let mut provider = harness_protocol::echo::EchoProvider;
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            match harness_protocol::serve(&mut provider, stdin.lock(), stdout.lock()) {
-                Ok(()) => ExitCode::SUCCESS,
+fn inspect(args: &[String]) -> ExitCode {
+    let Some(run_id) = args.first() else {
+        eprintln!("sim_harn inspect: run id required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let run_dir = root.join(".sim_harn").join("runs").join(run_id);
+    let manifest = std::fs::read_to_string(run_dir.join("manifest.json"));
+    match manifest {
+        Ok(text) => {
+            let value: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
                 Err(error) => {
-                    eprintln!("sim_harn tool-serve: {error}");
-                    ExitCode::FAILURE
+                    eprintln!("sim_harn inspect: {error}");
+                    return ExitCode::from(RUN_FAILED);
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
+        }
+        Err(error) => {
+            eprintln!("sim_harn inspect: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    }
+    if let Ok(trace) = std::fs::read_to_string(run_dir.join("trace.jsonl")) {
+        for line in trace
+            .lines()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+        {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                println!(
+                    "{:>6} {:>3} {}",
+                    value["step"].as_u64().unwrap_or(0),
+                    value["turn"].as_u64().unwrap_or(0),
+                    value["type"].as_str().unwrap_or("?")
+                );
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn sim(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("show") => {
+            let Some(run_id) = args.get(1) else {
+                eprintln!("sim_harn sim show: run id required");
+                return ExitCode::from(USING_USAGE);
+            };
+            let root = match cwd() {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
+            let path = root
+                .join(".sim_harn")
+                .join("sim")
+                .join(format!("{run_id}.json"));
+            match harness_sim::load_record(&path) {
+                Ok(sim) => {
+                    print_sim(&sim);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("sim_harn sim show: {error}");
+                    ExitCode::from(RUN_FAILED)
                 }
             }
         }
+        Some("continue") => sim_continue(&args[1..]),
         other => {
-            eprintln!("sim_harn tool-serve: unknown provider `{other}` (echo)");
-            ExitCode::from(2)
+            eprintln!(
+                "sim_harn sim: unknown subcommand `{}`",
+                other.unwrap_or("(none)")
+            );
+            ExitCode::from(USING_USAGE)
         }
     }
+}
+
+fn print_sim(sim: &SimRecord) {
+    println!(
+        "nextId={} problems={} aliases={}",
+        sim.next_id,
+        sim.problems.len(),
+        sim.aliases.len()
+    );
+    if let Some(carried) = &sim.carried_from {
+        println!(
+            "carriedFrom arm={} domain={} into={}",
+            carried.arm, carried.domain, carried.into
+        );
+    }
+    for (from, to) in &sim.aliases {
+        println!("alias {from} -> {to}");
+    }
+    for problem in &sim.problems {
+        println!(
+            "{} {} (opened round {})",
+            problem.id, problem.name, problem.opened_round
+        );
+        for attempt in &problem.attempts {
+            println!(
+                "  {} round={} sample={} accepted={} passed={}/{}{}{}",
+                attempt.attempt_id,
+                attempt.round,
+                attempt.sample,
+                attempt.accepted,
+                attempt.passed,
+                attempt.total,
+                if attempt.fixed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " fixed={:?}",
+                        attempt.fixed.iter().map(|c| c.as_str()).collect::<Vec<_>>()
+                    )
+                },
+                if attempt.missed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " missed={:?}",
+                        attempt
+                            .missed
+                            .iter()
+                            .map(|c| c.as_str())
+                            .collect::<Vec<_>>()
+                    )
+                }
+            );
+        }
+    }
+}
+
+fn sim_continue(args: &[String]) -> ExitCode {
+    let Some(source_run) = flag(args, "--from") else {
+        eprintln!("sim_harn sim continue: --from is required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let Some(_harness) = flag(args, "--harness") else {
+        eprintln!("sim_harn sim continue: --harness is required");
+        return ExitCode::from(USING_USAGE);
+    };
+    let domain = flag(args, "--domain").unwrap_or("coding_target");
+    let root = match cwd() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let Ok(source_run_id) = RunId::parse(source_run) else {
+        eprintln!("sim_harn sim continue: `{source_run}` is not a run id");
+        return ExitCode::from(USING_USAGE);
+    };
+    let source_path = root
+        .join(".sim_harn")
+        .join("sim")
+        .join(format!("{source_run}.json"));
+    let source = match harness_sim::load_record(&source_path) {
+        Ok(sim) => sim,
+        Err(error) => {
+            eprintln!("sim_harn sim continue: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let source_domain = source
+        .carried_from
+        .as_ref()
+        .map(|carried| carried.domain.clone())
+        .or_else(|| {
+            source
+                .problems
+                .iter()
+                .flat_map(|problem| problem.attempts.iter())
+                .next()
+                .map(|attempt| attempt.domain.clone())
+        })
+        .unwrap_or_else(|| "coding_source".into());
+    let target_run = harness_eval::suite::new_run_id();
+    let continued = match harness_sim::continue_run(
+        &source_path,
+        &source_run_id,
+        &source_domain,
+        &target_run,
+        domain,
+    ) {
+        Ok(record) => record,
+        Err(error) => {
+            eprintln!("sim_harn sim continue: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
+    let target_path = harness_sim::sim_path_for(&root, &target_run);
+    if let Err(error) = harness_sim::save_record(&target_path, &continued) {
+        eprintln!("sim_harn sim continue: {error}");
+        return ExitCode::from(RUN_FAILED);
+    }
+    println!("{}  {}", target_run, target_path.display());
+    ExitCode::SUCCESS
+}
+
+fn provider(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("show") => match harness_provider::resolve() {
+            Some(resolved) => {
+                println!("source: {:?}", resolved.source);
+                println!("preset: {}", resolved.config.preset);
+                println!("kind: {:?}", resolved.config.kind);
+                println!("model: {}", resolved.config.model);
+                println!("baseUrl: {}", resolved.config.base_url);
+                println!("hasKey: {}", !resolved.config.api_key.is_empty());
+                ExitCode::SUCCESS
+            }
+            None => {
+                println!("no provider configured (provider.json or environment)");
+                ExitCode::SUCCESS
+            }
+        },
+        Some("test") => {
+            let Some(resolved) = harness_provider::resolve() else {
+                eprintln!("sim_harn provider test: no provider configured");
+                return ExitCode::from(RUN_FAILED);
+            };
+            let started = std::time::Instant::now();
+            match harness_provider::complete(
+                &resolved.config,
+                "Reply with the single word: ok",
+                &[],
+            ) {
+                Ok(reply) => {
+                    println!(
+                        "ok  latency={}ms  text={}",
+                        started.elapsed().as_millis(),
+                        reply.text.trim()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("sim_harn provider test: {error}");
+                    ExitCode::from(RUN_FAILED)
+                }
+            }
+        }
+        Some("set") => provider_set(&args[1..]),
+        _ => {
+            eprintln!("sim_harn provider: use show, test, or set");
+            ExitCode::from(USING_USAGE)
+        }
+    }
+}
+
+fn provider_set(args: &[String]) -> ExitCode {
+    let existing = harness_provider::resolve().map(|resolved| resolved.config);
+    let preset = flag(args, "--preset");
+    let mut config = preset
+        .and_then(ProviderConfig::from_preset)
+        .or_else(|| existing.clone())
+        .unwrap_or_else(|| ProviderConfig::defaults(harness_provider::ProviderKind::OpenAi));
+    if let Some(base) = flag(args, "--base-url") {
+        config.base_url = base.to_string();
+    }
+    if let Some(model) = flag(args, "--model") {
+        config.model = model.to_string();
+    }
+    if let Some(key) = flag(args, "--key") {
+        config.api_key = key.to_string();
+    }
+    if let Some(max) = flag(args, "--max-tokens").and_then(|value| value.parse().ok()) {
+        config.max_tokens = max;
+    }
+    if let Err(error) = config.validate() {
+        eprintln!("sim_harn provider set: {error}");
+        return ExitCode::from(USING_USAGE);
+    }
+    match harness_provider::save(&config) {
+        Ok(()) => {
+            println!("saved {}", harness_provider::config_path().display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("sim_harn provider set: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn tool_serve(args: &[String]) -> ExitCode {
+    let provider = flag(args, "--provider").unwrap_or("builtin");
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let result = match provider {
+        "echo" => {
+            let mut provider = harness_protocol::echo::EchoProvider;
+            harness_protocol::serve(&mut provider, stdin.lock(), stdout.lock())
+        }
+        "builtin" => {
+            let root = match cwd() {
+                Ok(root) => root,
+                Err(code) => return code,
+            };
+            let mut provider = match harness_tools::BuiltinProvider::new(root) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    eprintln!("sim_harn tool-serve: {error}");
+                    return ExitCode::from(RUN_FAILED);
+                }
+            };
+            harness_protocol::serve(&mut provider, stdin.lock(), stdout.lock())
+        }
+        other => {
+            eprintln!("sim_harn tool-serve: unknown provider `{other}` (builtin, echo)");
+            return ExitCode::from(USING_USAGE);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sim_harn tool-serve: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn daemon_serve() -> ExitCode {
+    let port = std::env::var("SIM_HARN_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(7411);
+    match harness_daemon::serve_blocking(port) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sim_harn serve: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn daemon_desktop() -> ExitCode {
+    match harness_daemon::desktop_blocking() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("sim_harn desktop: {error}");
+            ExitCode::from(RUN_FAILED)
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }

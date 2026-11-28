@@ -5,17 +5,9 @@ edition.workspace = true
 
 [dependencies]
 harness-schema = { path = "../harness-schema" }
-harness-protocol = { path = "../harness-protocol" }
-harness-core = { path = "../harness-core" }
-harness-context = { path = "../harness-context" }
 harness-tools = { path = "../harness-tools" }
 harness-sandbox = { path = "../harness-sandbox" }
-harness-guard = { path = "../harness-guard" }
 harness-provider = { path = "../harness-provider" }
-harness-loop = { path = "../harness-loop" }
-harness-eval = { path = "../harness-eval" }
-harness-artifact = { path = "../harness-artifact" }
-harness-sim = { path = "../harness-sim" }
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true

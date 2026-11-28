@@ -79,7 +79,10 @@ fn evaluate_one(
             let actual = status_label(report);
             (
                 actual == expected,
-                format!("status `{actual}` (expected `{expected}`): {}", report.reason),
+                format!(
+                    "status `{actual}` (expected `{expected}`): {}",
+                    report.reason
+                ),
             )
         }
         CheckKind::Verifier => {
@@ -88,7 +91,10 @@ fn evaluate_one(
                     .verifications
                     .iter()
                     .any(|verification| verification.command == command && verification.ok),
-                None => report.verifications.iter().any(|verification| verification.ok),
+                None => report
+                    .verifications
+                    .iter()
+                    .any(|verification| verification.ok),
             };
             (
                 passed,
@@ -119,10 +125,7 @@ fn evaluate_one(
             let want = check.spec.approvals_required.unwrap_or(true);
             (
                 (report.approvals_required > 0) == want,
-                format!(
-                    "{} approval-required step(s)",
-                    report.approvals_required
-                ),
+                format!("{} approval-required step(s)", report.approvals_required),
             )
         }
     };

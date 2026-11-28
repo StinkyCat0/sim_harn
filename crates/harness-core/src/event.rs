@@ -8,18 +8,36 @@ pub type Seq = u64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    User { text: String },
-    Assistant { text: String },
-    ToolCall { name: String, input: String },
-    ToolResult { name: String, text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    ToolCall {
+        name: String,
+        input: String,
+    },
+    ToolResult {
+        name: String,
+        text: String,
+    },
     /// Short-term working state. Only the newest scratchpad is live.
-    Scratchpad { text: String },
+    Scratchpad {
+        text: String,
+    },
     /// Long-term memory. Retrieval is not implemented; entries assemble in
     /// order, verbatim.
-    Memo { text: String, tags: Vec<String> },
+    Memo {
+        text: String,
+        tags: Vec<String>,
+    },
     /// A recorded compaction: `covers` is replaced by `summary` in the prompt.
     /// Append-only, so a later turn cannot silently un-summarize history.
-    Compact { covers: Vec<Seq>, summary: String },
+    Compact {
+        covers: Vec<Seq>,
+        summary: String,
+    },
 }
 
 impl Event {

@@ -19,7 +19,10 @@ pub fn intercept(
     ledger: Option<&ApprovalLedger>,
     step_id: &StepId,
 ) -> Interception {
-    let granted = matches!(ledger.and_then(|ledger| ledger.lookup(step_id)), Some(Decision::Granted));
+    let granted = matches!(
+        ledger.and_then(|ledger| ledger.lookup(step_id)),
+        Some(Decision::Granted)
+    );
     match check(descriptor, arguments, rules) {
         Verdict::Deny { rule } => Interception::Denied {
             detail: format!("blocked: {rule}"),

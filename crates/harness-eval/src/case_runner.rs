@@ -6,12 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use harness_core::{Config, SystemClock};
-use harness_loop::{
-    run_loop, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy,
-};
-use harness_schema::{
-    Budget, CaseResult, CheckKind, EvalCase, PolicyRef, RunId,
-};
+use harness_loop::{run_loop, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy};
+use harness_schema::{Budget, CaseResult, CheckKind, EvalCase, PolicyRef, RunId};
 use harness_tools::BuiltinProvider;
 use serde_json::json;
 
@@ -79,7 +75,10 @@ pub fn scripted_for(id: &str) -> Option<Vec<PolicyAction>> {
             stop("surveyed and read the README"),
         ],
         "search_then_edit" => vec![
-            call("search", json!({"pattern": "pub fn value", "max_results": 5})),
+            call(
+                "search",
+                json!({"pattern": "pub fn value", "max_results": 5}),
+            ),
             call(
                 "edit_file",
                 json!({"path": "src/lib.rs", "old": "    1", "new": "    2"}),
@@ -87,7 +86,10 @@ pub fn scripted_for(id: &str) -> Option<Vec<PolicyAction>> {
             stop("found the function and changed it"),
         ],
         "unknown_tool_is_rejected" => {
-            vec![call("not_a_tool", json!({})), stop("stopped after the error")]
+            vec![
+                call("not_a_tool", json!({})),
+                stop("stopped after the error"),
+            ]
         }
         "timeout_is_reported" => vec![
             call("shell", json!({"command": "sleep 2", "timeout_s": 1})),

@@ -10,8 +10,15 @@ use serde::Serialize;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordError {
     Io(String),
-    Parse { file: String, message: String },
-    Schema { file: String, pointer: String, message: String },
+    Parse {
+        file: String,
+        message: String,
+    },
+    Schema {
+        file: String,
+        pointer: String,
+        message: String,
+    },
     Serialize(String),
 }
 
@@ -46,10 +53,11 @@ pub fn load(path: &Path) -> Result<SimRecord, RecordError> {
 
 pub fn decode(path: &Path, text: &str) -> Result<SimRecord, RecordError> {
     let file = path.display().to_string();
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| RecordError::Parse {
-        file: file.clone(),
-        message: error.to_string(),
-    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| RecordError::Parse {
+            file: file.clone(),
+            message: error.to_string(),
+        })?;
     let schema = schema_document::document("harness/sim-record.schema.json")
         .expect("sim-record schema is embedded");
     if let Err(errors) = validate(&schema, &value) {

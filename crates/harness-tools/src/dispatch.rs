@@ -129,9 +129,11 @@ impl Workspace {
                 });
             }
         }
-        let canonical = ancestor.canonicalize().map_err(|error| ToolFailure::Failed {
-            message: format!("{}: {error}", ancestor.display()),
-        })?;
+        let canonical = ancestor
+            .canonicalize()
+            .map_err(|error| ToolFailure::Failed {
+                message: format!("{}: {error}", ancestor.display()),
+            })?;
         if !canonical.starts_with(&self.root) {
             return Err(ToolFailure::Denied {
                 reason: "path escapes the workspace".into(),

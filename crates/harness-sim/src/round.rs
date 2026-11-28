@@ -154,8 +154,7 @@ pub fn run_round(
     std::fs::create_dir_all(&candidates_dir).map_err(|error| RoundError::Io(error.to_string()))?;
 
     let mut sim = if config.sim_path.exists() {
-        record_io::load(&config.sim_path)
-            .map_err(|error| RoundError::Record(error.to_string()))?
+        record_io::load(&config.sim_path).map_err(|error| RoundError::Record(error.to_string()))?
     } else {
         SimRecord::empty()
     };
@@ -175,16 +174,20 @@ pub fn run_round(
         .collect();
 
     if candidates.is_empty() {
-        return write_outcome(config, &round_dir, RoundOutcome {
-            v: 1,
-            run_id: config.run_id.clone(),
-            round: config.round,
-            selected: None,
-            attempt: None,
-            sim_changed: false,
-            candidates: Vec::new(),
-            eval_reports: Vec::new(),
-        });
+        return write_outcome(
+            config,
+            &round_dir,
+            RoundOutcome {
+                v: 1,
+                run_id: config.run_id.clone(),
+                round: config.round,
+                selected: None,
+                attempt: None,
+                sim_changed: false,
+                candidates: Vec::new(),
+                eval_reports: Vec::new(),
+            },
+        );
     }
 
     let base_digest = harness_artifact::digest_bundle(&config.base_harness)
@@ -265,7 +268,8 @@ pub fn run_round(
         if index < candidates.len() {
             let candidate = &candidates[index];
             let eval = &evals[index];
-            let prediction = prediction_check::check(&candidate.predicted_fixes, &eval.passed_cases);
+            let prediction =
+                prediction_check::check(&candidate.predicted_fixes, &eval.passed_cases);
             let harness_dir = candidates_dir.join(index.to_string()).join("harness");
             let digest = harness_artifact::digest_bundle(&harness_dir)
                 .map_err(|error| RoundError::Artifact(error.to_string()))?;

@@ -61,7 +61,10 @@ pub fn write_file(workspace: &Workspace, args: &Args) -> Result<String, ToolFail
     let content = args.str("content");
     if content.len() > MAX_WRITE_BYTES {
         return Err(ToolFailure::Denied {
-            reason: format!("content is {} bytes; the write limit is 1 MiB", content.len()),
+            reason: format!(
+                "content is {} bytes; the write limit is 1 MiB",
+                content.len()
+            ),
         });
     }
     if let Some(parent) = path.parent() {

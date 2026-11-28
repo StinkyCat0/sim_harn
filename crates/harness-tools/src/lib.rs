@@ -14,4 +14,3 @@ pub use tool_catalog::{catalog, find};
 
 #[cfg(test)]
 mod tests;
-

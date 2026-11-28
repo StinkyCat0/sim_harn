@@ -24,7 +24,10 @@ pub fn check(predicted: &[CaseId], passed: &[CaseId]) -> Prediction {
     Prediction { fixed, missed }
 }
 
-pub fn attempt_id(problem: &harness_schema::ProblemId, existing: usize) -> harness_schema::AttemptId {
+pub fn attempt_id(
+    problem: &harness_schema::ProblemId,
+    existing: usize,
+) -> harness_schema::AttemptId {
     harness_schema::AttemptId::parse(&format!("{problem}:a{}", existing + 1))
         .expect("attempt id is well formed")
 }

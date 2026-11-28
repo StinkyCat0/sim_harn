@@ -1,9 +1,7 @@
 //! The built-in catalog. These descriptors are the contract the model reads,
 //! the validator enforces, and the UI documents — one source of truth.
 
-use harness_schema::{
-    ApprovalClass, SandboxClass, SideEffect, ToolDescriptor,
-};
+use harness_schema::{ApprovalClass, SandboxClass, SideEffect, ToolDescriptor};
 use serde_json::{json, Value};
 
 fn input_schema(required: &[&str], properties: Value) -> Value {

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sim_harn</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <img src="/icon.svg" alt="" width="28" height="28" />
+        <div>
+          <h1>sim_harn</h1>
+          <p class="muted">context · tools · sandbox · loop · evals · SIM</p>
+        </div>
+      </div>
+      <nav id="tabs" role="tablist">
+        <button data-tab="runs" class="active">Runs</button>
+        <button data-tab="evals">Evals</button>
+        <button data-tab="sim">SIM</button>
+        <button data-tab="sandbox">Sandbox</button>
+        <button data-tab="provider">Provider</button>
+      </nav>
+      <div id="health" class="pill">connecting…</div>
+    </header>
+
+    <main>
+      <section id="panel-runs" class="panel active">
+        <div class="split">
+          <aside>
+            <h2>Runs</h2>
+            <ul id="run-list" class="list"></ul>
+          </aside>
+          <article>
+            <h2 id="run-title">Select a run</h2>
+            <pre id="run-manifest" class="box muted">No run selected.</pre>
+            <h3>Trace</h3>
+            <div id="trace" class="box trace">No trace loaded.</div>
+          </article>
+        </div>
+      </section>
+
+      <section id="panel-evals" class="panel">
+        <div class="split">
+          <aside>
+            <h2>Reports</h2>
+            <ul id="eval-list" class="list"></ul>
+          </aside>
+          <article>
+            <h2 id="eval-title">Select a report</h2>
+            <div id="eval-detail" class="box">No report selected.</div>
+          </article>
+        </div>
+      </section>
+
+      <section id="panel-sim" class="panel">
+        <h2>Self-Improvement Memory</h2>
+        <form id="sim-form" class="row">
+          <input id="sim-run" placeholder="run id" aria-label="run id" />
+          <button type="submit">Load ledger</button>
+        </form>
+        <div id="sim-meta" class="muted"></div>
+        <div id="sim-body" class="box">No ledger loaded.</div>
+      </section>
+
+      <section id="panel-sandbox" class="panel">
+        <h2>Sandbox</h2>
+        <div id="sandbox-caps" class="box muted">Loading capabilities…</div>
+        <form id="exec-form" class="row">
+          <input id="exec-command" placeholder="command to run in the workspace" aria-label="command" />
+          <button type="submit">Run</button>
+        </form>
+        <pre id="exec-output" class="box trace"></pre>
+      </section>
+
+      <section id="panel-provider" class="panel">
+        <h2>Provider</h2>
+        <p id="provider-state" class="muted">Loading…</p>
+        <form id="provider-form" class="grid">
+          <label>Preset
+            <select id="preset"></select>
+          </label>
+          <label>Model
+            <input id="model" autocomplete="off" />
+          </label>
+          <label>Base URL
+            <input id="base-url" autocomplete="off" />
+          </label>
+          <label>API key
+            <input id="api-key" type="password" autocomplete="off" placeholder="leave blank to keep the stored key" />
+          </label>
+          <div class="row">
+            <button type="submit">Save</button>
+            <button type="button" id="provider-test" class="ghost">Test</button>
+          </div>
+        </form>
+        <pre id="provider-result" class="box muted"></pre>
+        <p class="muted small">
+          Keys are read from provider.json (mode 0600) or, when no file exists,
+          from OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY. A stored
+          key is never returned to this page.
+        </p>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

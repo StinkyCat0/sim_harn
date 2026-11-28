@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use harness_schema::{RunStatus, RunId};
+use harness_schema::{RunId, RunStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::step_record::StepRecord;

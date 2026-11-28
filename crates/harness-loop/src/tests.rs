@@ -16,10 +16,8 @@ fn workspace(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "harness-loop-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("harness-loop-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -149,9 +147,9 @@ fn a_hard_denial_is_recorded_and_never_dispatched() {
         .expect("guard step");
     assert!(guard.detail.contains("filesystem root"), "{}", guard.detail);
     let trace = trace_values(&ctx);
-    assert!(trace.iter().any(|record| {
-        record["type"] == "guard_verdict" && record["verdict"] == "deny"
-    }));
+    assert!(trace
+        .iter()
+        .any(|record| { record["type"] == "guard_verdict" && record["verdict"] == "deny" }));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -202,8 +200,8 @@ fn the_turn_budget_is_terminal() {
     assert_eq!(report.status, RunStatus::MaxTurns);
     assert_eq!(report.turns, 1);
     let trace = trace_values(&ctx);
-    assert!(trace.iter().any(|record| {
-        record["type"] == "budget_exhausted" && record["limit"] == "turns"
-    }));
+    assert!(trace
+        .iter()
+        .any(|record| { record["type"] == "budget_exhausted" && record["limit"] == "turns" }));
     std::fs::remove_dir_all(dir).unwrap();
 }

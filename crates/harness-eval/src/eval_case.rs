@@ -29,5 +29,8 @@ pub fn load(path: &Path) -> std::io::Result<EvalCase> {
 }
 
 pub fn case_path(project_root: &Path, id: &str) -> std::path::PathBuf {
-    project_root.join("evals").join("cases").join(format!("{id}.json"))
+    project_root
+        .join("evals")
+        .join("cases")
+        .join(format!("{id}.json"))
 }

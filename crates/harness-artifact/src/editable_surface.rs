@@ -42,7 +42,10 @@ mod tests {
 
     #[test]
     fn rejects_escape_attempts() {
-        assert_eq!(normalize("prompts/system.md").as_deref(), Some("prompts/system.md"));
+        assert_eq!(
+            normalize("prompts/system.md").as_deref(),
+            Some("prompts/system.md")
+        );
         assert_eq!(normalize("./harness.json").as_deref(), Some("harness.json"));
         for bad in ["../x", "/etc/passwd", "a/../../x", "", ".", "a\0b"] {
             assert!(normalize(bad).is_none(), "{bad}");

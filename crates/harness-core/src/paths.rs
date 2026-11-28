@@ -75,8 +75,6 @@ mod tests {
         let paths = StatePaths::new("/tmp/ws");
         assert_eq!(paths.root(), Path::new("/tmp/ws/.sim_harn"));
         assert_eq!(paths.runs_dir(), Path::new("/tmp/ws/.sim_harn/runs"));
-        assert!(paths
-            .run_dir("run-1")
-            .ends_with("runs/run-1"));
+        assert!(paths.run_dir("run-1").ends_with("runs/run-1"));
     }
 }

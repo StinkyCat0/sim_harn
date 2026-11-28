@@ -99,7 +99,13 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
     let mut stop: Option<(RunStatus, String)> = None;
     let mut last_used: u32 = 0;
 
-    push_event(&mut events, &mut next_seq, Event::User { text: prompt.into() });
+    push_event(
+        &mut events,
+        &mut next_seq,
+        Event::User {
+            text: prompt.into(),
+        },
+    );
 
     let started_record = TraceRecord::RunStarted {
         v: 1,
@@ -114,7 +120,13 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
         budget: ctx.budget.clone(),
     };
     if let Err(error) = write_trace(ctx, started_record, &mut step) {
-        return report_without_trace(ctx, prompt, started, RunStatus::Error, format!("trace: {error}"));
+        return report_without_trace(
+            ctx,
+            prompt,
+            started,
+            RunStatus::Error,
+            format!("trace: {error}"),
+        );
     }
 
     loop {
@@ -236,9 +248,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
             }
             PolicyAction::Call { tool, arguments } => {
                 let call_step = step;
-                if let Some(repeats) =
-                    stall.observe(&tool, &arguments, ctx.budget.stall_after)
-                {
+                if let Some(repeats) = stall.observe(&tool, &arguments, ctx.budget.stall_after) {
                     let reason =
                         format!("`{tool}` repeated {repeats} times with identical arguments");
                     let record = TraceRecord::LoopStalled {
@@ -256,8 +266,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                 }
                 if tool_calls >= ctx.budget.max_tool_calls {
                     let limit = BudgetLimit::ToolCalls;
-                    let reason =
-                        format!("tool-call ceiling {} reached", ctx.budget.max_tool_calls);
+                    let reason = format!("tool-call ceiling {} reached", ctx.budget.max_tool_calls);
                     emit_budget_exhausted(ctx, &mut step, turn, &limit, &reason);
                     stop = Some((status_for_limit(limit), reason));
                     break;
@@ -277,13 +286,9 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     break;
                 }
 
-                let step_id = StepId::parse(&format!(
-                    "{}:t{}:s{}",
-                    ctx.run_id, turn, call_step
-                ))
-                .expect("step id is well formed");
-                let input =
-                    serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
+                let step_id = StepId::parse(&format!("{}:t{}:s{}", ctx.run_id, turn, call_step))
+                    .expect("step id is well formed");
+                let input = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
                 push_event(
                     &mut events,
                     &mut next_seq,
@@ -378,10 +383,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                                     run_id: ctx.run_id.clone(),
                                     turn,
                                     step_id: step_id.clone(),
-                                    deadline_ms: ctx
-                                        .clock
-                                        .now_ms()
-                                        .max(0) as u64
+                                    deadline_ms: ctx.clock.now_ms().max(0) as u64
                                         + descriptor.timeout_ms as u64,
                                     approval,
                                 };
@@ -456,8 +458,7 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
                     && !ctx.verifiers.is_empty()
                 {
                     for command in ctx.verifiers.clone() {
-                        let verification =
-                            verification::run_command(&ctx.sandbox, &command);
+                        let verification = verification::run_command(&ctx.sandbox, &command);
                         push_event(
                             &mut events,
                             &mut next_seq,
@@ -609,12 +610,10 @@ pub fn run_loop(prompt: &str, ctx: &mut RunContext, policy: &mut dyn Policy) -> 
     }
 }
 
-fn write_trace(
-    ctx: &mut RunContext,
-    record: TraceRecord,
-    step: &mut u32,
-) -> Result<(), String> {
-    ctx.trace.write(&record).map_err(|error| error.to_string())?;
+fn write_trace(ctx: &mut RunContext, record: TraceRecord, step: &mut u32) -> Result<(), String> {
+    ctx.trace
+        .write(&record)
+        .map_err(|error| error.to_string())?;
     *step += 1;
     Ok(())
 }

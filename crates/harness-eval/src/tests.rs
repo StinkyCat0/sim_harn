@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use harness_schema::{EvalReport, RunId, schema_document, validate};
+use harness_schema::{schema_document, validate, EvalReport, RunId};
 
 use crate::split::{self, SplitName};
 use crate::suite::run_split;
@@ -18,10 +18,8 @@ fn temp_project(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "harness-eval-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("harness-eval-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

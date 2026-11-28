@@ -1,1 +1,464 @@
-//! Local daemon: the inspector API and desktop launcher.
+//! Local daemon: a read-mostly view over `.sim_harn/` plus provider settings.
+//! It owns no state that cannot be reconstructed from files the CLI writes.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use harness_provider::{presets, resolve, save, ProviderConfig, ProviderKind, ProviderView};
+use harness_sandbox::{Config as SandboxConfig, Sandbox};
+use harness_schema::{EvalReport, RunManifest};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone)]
+struct AppState {
+    root: Arc<PathBuf>,
+}
+
+pub fn router(root: PathBuf) -> Router {
+    let state = AppState {
+        root: Arc::new(root),
+    };
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/icon.svg", get(icon))
+        .route("/api/health", get(health))
+        .route("/api/provider", get(provider_get).post(provider_set))
+        .route("/api/provider/test", post(provider_test))
+        .route("/api/tools", get(tools))
+        .route("/api/runs", get(runs))
+        .route("/api/runs/{id}", get(run))
+        .route("/api/runs/{id}/trace", get(run_trace))
+        .route("/api/evals", get(evals))
+        .route("/api/evals/{id}", get(eval))
+        .route("/api/sim/{run}", get(sim))
+        .route("/api/sandbox", get(sandbox))
+        .route("/api/sandbox/exec", post(sandbox_exec))
+        .with_state(state)
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("../../../ui/index.html"),
+    )
+}
+
+async fn app_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../../../ui/app.js"),
+    )
+}
+
+async fn style_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../../../ui/style.css"),
+    )
+}
+
+async fn icon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("../../../ui/icon.svg"),
+    )
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true, "name": "sim_harn", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderState {
+    configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<ProviderView>,
+    source: Option<String>,
+    presets: Vec<harness_provider::Preset>,
+}
+
+fn provider_state() -> ProviderState {
+    match resolve() {
+        Some(resolved) => ProviderState {
+            configured: true,
+            provider: Some(resolved.config.view()),
+            source: Some(
+                match resolved.source {
+                    harness_provider::KeySource::File => "file",
+                    harness_provider::KeySource::Env => "environment",
+                    harness_provider::KeySource::ProviderEnv => "provider environment",
+                }
+                .to_string(),
+            ),
+            presets: presets(),
+        },
+        None => ProviderState {
+            configured: false,
+            provider: None,
+            source: None,
+            presets: presets(),
+        },
+    }
+}
+
+async fn provider_get() -> Json<ProviderState> {
+    Json(provider_state())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderInput {
+    preset: Option<String>,
+    kind: Option<ProviderKind>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    max_tokens: Option<u32>,
+}
+
+async fn provider_set(
+    Json(input): Json<ProviderInput>,
+) -> Result<Json<ProviderState>, (StatusCode, String)> {
+    let existing = resolve().map(|resolved| resolved.config);
+    let mut config = input
+        .preset
+        .as_deref()
+        .and_then(ProviderConfig::from_preset)
+        .or_else(|| existing.clone())
+        .unwrap_or_else(|| ProviderConfig::defaults(ProviderKind::OpenAi));
+    if let Some(kind) = input.kind {
+        config.kind = kind;
+    }
+    if let Some(base) = input.base_url.filter(|value| !value.trim().is_empty()) {
+        config.base_url = base.trim().to_string();
+    }
+    if let Some(model) = input.model.filter(|value| !value.trim().is_empty()) {
+        config.model = model.trim().to_string();
+    }
+    if let Some(key) = input.api_key.filter(|value| !value.trim().is_empty()) {
+        config.api_key = key.trim().to_string();
+    } else if let Some(existing) = existing {
+        config.api_key = existing.api_key;
+    }
+    if let Some(max) = input.max_tokens {
+        config.max_tokens = max.clamp(64, 32_000);
+    }
+    config
+        .validate()
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    save(&config).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(provider_state()))
+}
+
+async fn provider_test() -> Result<Json<Value>, (StatusCode, String)> {
+    let config = resolve().map(|resolved| resolved.config).ok_or((
+        StatusCode::BAD_REQUEST,
+        "configure a provider first".to_string(),
+    ))?;
+    let result = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        harness_provider::complete(&config, "Reply with the single word: ok", &[])
+            .map(|reply| (reply.text, started.elapsed().as_millis() as u64))
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(match result {
+        Ok((text, latency_ms)) => json!({ "ok": true, "latencyMs": latency_ms, "text": text }),
+        Err(error) => json!({ "ok": false, "error": error.to_string() }),
+    }))
+}
+
+async fn tools() -> Json<Value> {
+    Json(json!(harness_tools::catalog()))
+}
+
+async fn runs(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = state.root.join(".sim_harn").join("runs");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let manifest = entry.path().join("manifest.json");
+            let Ok(text) = std::fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<RunManifest>(&text) else {
+                continue;
+            };
+            let trace = entry.path().join("trace.jsonl");
+            out.push(json!({
+                "runId": manifest.run_id,
+                "task": manifest.task,
+                "domain": manifest.domain,
+                "split": manifest.split,
+                "createdAt": manifest.created_at,
+                "traceBytes": std::fs::metadata(&trace).map(|m| m.len()).unwrap_or(0),
+            }));
+        }
+    }
+    out.sort_by(|a, b| b["createdAt"].as_i64().cmp(&a["createdAt"].as_i64()));
+    Ok(Json(json!(out)))
+}
+
+fn run_dir(root: &Path, id: &str) -> PathBuf {
+    root.join(".sim_harn").join("runs").join(id)
+}
+
+async fn run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let dir = run_dir(&state.root, &id);
+    let text = std::fs::read_to_string(dir.join("manifest.json"))
+        .map_err(|_| (StatusCode::NOT_FOUND, format!("run {id}")))?;
+    let manifest: RunManifest = serde_json::from_str(&text)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let trace = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap_or_default();
+    let records = trace.lines().count();
+    Ok(Json(
+        json!({ "manifest": manifest, "traceRecords": records }),
+    ))
+}
+
+async fn run_trace(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let path = run_dir(&state.root, &id).join("trace.jsonl");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| (StatusCode::NOT_FOUND, format!("trace {id}")))?;
+    let capped: String = text.chars().take(1024 * 1024).collect();
+    Ok(Json(json!({ "id": id, "text": capped })))
+}
+
+async fn evals(State(state): State<AppState>) -> Json<Value> {
+    let dir = state.root.join(".sim_harn").join("evals").join("reports");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(report) = serde_json::from_str::<EvalReport>(&text) else {
+                continue;
+            };
+            out.push(json!({
+                "runId": report.run_id,
+                "split": report.split,
+                "passed": report.passed,
+                "total": report.total,
+                "score": report.score,
+                "createdAt": report.created_at,
+            }));
+        }
+    }
+    out.sort_by(|a, b| b["createdAt"].as_i64().cmp(&a["createdAt"].as_i64()));
+    Json(json!(out))
+}
+
+async fn eval(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<EvalReport>, (StatusCode, String)> {
+    let path = state
+        .root
+        .join(".sim_harn")
+        .join("evals")
+        .join("reports")
+        .join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| (StatusCode::NOT_FOUND, format!("eval {id}")))?;
+    serde_json::from_str(&text)
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn sim(
+    State(state): State<AppState>,
+    AxumPath(run): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let path = state
+        .root
+        .join(".sim_harn")
+        .join("sim")
+        .join(format!("{run}.json"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| (StatusCode::NOT_FOUND, format!("sim for {run}")))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(value))
+}
+
+async fn sandbox(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = (*state.root).clone();
+    tokio::task::spawn_blocking(move || {
+        let sandbox = Sandbox::new(SandboxConfig::new(&root))
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        Ok(json!({
+            "capabilities": sandbox.capabilities(),
+            "usageBytes": sandbox.usage_bytes(),
+            "snapshots": sandbox.snapshots(),
+        }))
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct ExecRequest {
+    command: String,
+}
+
+async fn sandbox_exec(
+    State(state): State<AppState>,
+    Json(request): Json<ExecRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = (*state.root).clone();
+    let command = request.command;
+    tokio::task::spawn_blocking(move || {
+        let sandbox = Sandbox::new(SandboxConfig::new(&root))
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        Ok(json!(sandbox.run(&command)))
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+}
+
+pub async fn serve(port: u16) -> std::io::Result<()> {
+    let root = std::env::current_dir()?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let addr = listener.local_addr()?;
+    println!("sim_harn listening on http://{addr}");
+    axum::serve(listener, router(root)).await
+}
+
+pub fn serve_blocking(port: u16) -> std::io::Result<()> {
+    runtime()?.block_on(serve(port))
+}
+
+pub fn desktop_blocking() -> std::io::Result<()> {
+    runtime()?.block_on(desktop())
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+}
+
+async fn desktop() -> std::io::Result<()> {
+    let root = std::env::current_dir()?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let addr = listener.local_addr()?;
+    let url = format!("http://{addr}");
+    println!("sim_harn desktop: {url}");
+
+    let launched = open_browser(&url);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(root)).await;
+    });
+
+    match launched {
+        Launched::Tracked(mut child) => {
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+        }
+        Launched::Opened | Launched::Failed => {
+            println!("Ctrl+C stops the server.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    server.abort();
+    Ok(())
+}
+
+enum Launched {
+    Tracked(std::process::Child),
+    Opened,
+    Failed,
+}
+
+fn open_browser(url: &str) -> Launched {
+    if let Ok(custom) = std::env::var("SIM_HARN_BROWSER") {
+        if let Some(child) = try_spawn(&custom, &[url.to_string()]) {
+            return Launched::Tracked(child);
+        }
+    }
+    let profile = data_home().join("sim_harn").join("profile");
+    let _ = std::fs::create_dir_all(&profile);
+    for name in [
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+        "brave",
+        "brave-browser",
+        "microsoft-edge-stable",
+        "vivaldi-stable",
+    ] {
+        if which(name).is_none() {
+            continue;
+        }
+        let args = vec![
+            format!("--app={url}"),
+            "--class=sim_harn".to_string(),
+            format!("--user-data-dir={}", profile.display()),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--window-size=1440,960".to_string(),
+        ];
+        if let Some(child) = try_spawn(name, &args) {
+            return Launched::Tracked(child);
+        }
+    }
+    for launcher in ["firefox", "xdg-open"] {
+        if which(launcher).is_none() {
+            continue;
+        }
+        if let Some(mut child) = try_spawn(launcher, &[url.to_string()]) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Launched::Opened;
+        }
+    }
+    Launched::Failed
+}
+
+fn try_spawn(program: &str, args: &[String]) -> Option<std::process::Child> {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn which(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
