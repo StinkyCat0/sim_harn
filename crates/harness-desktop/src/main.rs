@@ -22,6 +22,7 @@ const GTK_WRAP_WORD_CHAR: c_int = 3;
 const G_SOURCE_REMOVE: c_int = 0;
 
 #[link(name = "gtk-3")]
+#[allow(dead_code)]
 extern "C" {
     fn gtk_init_check(argc: *mut c_int, argv: *mut *mut *mut c_char) -> c_int;
     fn gtk_main();
@@ -68,6 +69,7 @@ extern "C" {
 }
 
 #[link(name = "gobject-2.0")]
+#[allow(dead_code)]
 extern "C" {
     fn g_signal_connect_data(
         instance: *mut c_void,
@@ -81,6 +83,7 @@ extern "C" {
 }
 
 #[link(name = "glib-2.0")]
+#[allow(dead_code)]
 extern "C" {
     fn g_idle_add(
         function: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,

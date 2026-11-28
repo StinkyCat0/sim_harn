@@ -766,3 +766,194 @@ fn report_without_trace(
         transcript: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use harness_core::{Config, FixedClock};
+    use harness_schema::{Budget, PolicyRef, RunId, RunStatus};
+    use harness_tools::BuiltinProvider;
+    use serde_json::json;
+
+    use super::{run_loop, RunContext};
+    use crate::policy::{Policy, PolicyAction, PolicyView};
+    use crate::step_record::StepRecord;
+
+    fn workspace(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "harness-loop-ctx-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn context(workspace: &Path) -> RunContext {
+        let dispatcher = BuiltinProvider::new(workspace).unwrap();
+        let sandbox = dispatcher.sandbox_arc();
+        let run_id = RunId::parse("run-1700000000000-a1b2c3").unwrap();
+        let run_dir = workspace
+            .join(".sim_harn")
+            .join("runs")
+            .join(run_id.to_string());
+        let mut ctx = RunContext::new(
+            run_id,
+            workspace.to_path_buf(),
+            Box::new(dispatcher),
+            sandbox,
+            Arc::new(FixedClock::new(1000)),
+            &run_dir,
+            PolicyRef {
+                provider: "scripted".into(),
+                model: "scripted".into(),
+            },
+        )
+        .unwrap();
+        ctx.config = Config {
+            system_prompt: "You are a coding agent.".into(),
+            budget_tokens: 4000,
+            reserve_tokens: 256,
+            ..Config::default()
+        };
+        ctx.budget = Budget::default();
+        ctx
+    }
+
+    fn trace_records(ctx: &RunContext) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(ctx.trace.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    struct UsagePolicy {
+        actions: VecDeque<PolicyAction>,
+        usage: Option<(u32, u32)>,
+    }
+
+    impl Policy for UsagePolicy {
+        fn next(&mut self, _view: &PolicyView<'_>) -> PolicyAction {
+            self.actions.pop_front().unwrap_or(PolicyAction::Stop {
+                reason: "done".into(),
+            })
+        }
+
+        fn last_usage(&self) -> Option<(u32, u32)> {
+            self.usage
+        }
+    }
+
+    #[test]
+    fn a_cancelled_flag_stops_with_cancelled_status() {
+        let dir = workspace("cancel");
+        let mut ctx = context(&dir);
+        ctx.cancel = Some(Arc::new(AtomicBool::new(true)));
+        let mut policy = UsagePolicy {
+            actions: VecDeque::new(),
+            usage: None,
+        };
+
+        let report = run_loop("do work", &mut ctx, &mut policy);
+
+        assert_eq!(report.status, RunStatus::Cancelled);
+        assert_eq!(report.reason, "cancelled by the caller");
+        assert!(report.steps.is_empty());
+        assert!(!trace_records(&ctx)
+            .iter()
+            .any(|record| record["type"] == "budget_exhausted"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn on_step_sees_every_appended_record() {
+        let dir = workspace("onstep");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let mut ctx = context(&dir);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        ctx.on_step = Some(Arc::new(move |record: &StepRecord| {
+            sink.lock().unwrap().push(record.kind.clone());
+        }));
+        let mut policy = UsagePolicy {
+            actions: VecDeque::from(vec![
+                PolicyAction::Call {
+                    tool: "list_dir".into(),
+                    arguments: json!({"path": "."}),
+                },
+                PolicyAction::Reply {
+                    text: "listed".into(),
+                },
+            ]),
+            usage: None,
+        };
+
+        let report = run_loop("list the directory", &mut ctx, &mut policy);
+
+        assert_eq!(report.status, RunStatus::Completed, "{}", report.reason);
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|kind| kind == "tool"), "{seen:?}");
+        assert!(seen.iter().any(|kind| kind == "assistant"), "{seen:?}");
+        assert_eq!(seen.len(), report.steps.len());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provider_usage_replaces_the_character_estimate_in_traces() {
+        let dir = workspace("usage");
+        let mut ctx = context(&dir);
+        let mut policy = UsagePolicy {
+            actions: VecDeque::from(vec![
+                PolicyAction::Reply {
+                    text: "hello from the model".into(),
+                },
+                PolicyAction::Stop {
+                    reason: "finished".into(),
+                },
+            ]),
+            usage: Some((321, 54)),
+        };
+
+        let report = run_loop("say hello", &mut ctx, &mut policy);
+
+        assert_eq!(report.status, RunStatus::Completed);
+        assert_eq!(report.total_tokens, 108, "54 out for each of two replies");
+        let replies: Vec<_> = trace_records(&ctx)
+            .into_iter()
+            .filter(|record| record["type"] == "model_reply")
+            .collect();
+        assert!(!replies.is_empty());
+        for reply in replies {
+            assert_eq!(reply["tokensIn"], 321, "{reply}");
+            assert_eq!(reply["tokensOut"], 54, "{reply}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_redaction_patterns_apply_to_the_prompt_and_are_counted() {
+        let dir = workspace("redact");
+        let mut ctx = context(&dir);
+        ctx.redact_patterns = vec!["MYTOKEN[0-9]+".into()];
+        let mut policy = UsagePolicy {
+            actions: VecDeque::from(vec![PolicyAction::Stop {
+                reason: "done".into(),
+            }]),
+            usage: None,
+        };
+
+        let report = run_loop("use MYTOKEN42 in the shell", &mut ctx, &mut policy);
+
+        assert_eq!(report.status, RunStatus::Completed);
+        assert_eq!(report.redactions, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

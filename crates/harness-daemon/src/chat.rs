@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_artifact::{bundle_layout, digest_bundle, load as load_bundle, prompt as read_prompt};
-use harness_core::{Config, LoggedEvent, SystemClock};
+use harness_artifact::{bundle_layout, digest_bundle, load as load_bundle, load_profile};
+use harness_core::{Config, Event, LoggedEvent, SystemClock};
+use harness_guard::{redact, redact_patterns, ApprovalLedger};
 use harness_loop::{
     run_loop, ModelPolicy, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy, StepRecord,
 };

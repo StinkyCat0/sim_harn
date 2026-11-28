@@ -403,3 +403,75 @@ fn failure(error: ToolFailure, started: Instant) -> ToolCallOutcome {
         refusal: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "harness-tools-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn default_provider_lists_six_tools() {
+        let root = temp_workspace("default");
+        let provider = BuiltinProvider::new(&root).unwrap();
+        assert_eq!(provider.descriptors().len(), 6);
+        let names = provider
+            .list_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "read_file",
+                "write_file",
+                "edit_file",
+                "list_dir",
+                "search",
+                "shell"
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_descriptors_limits_listing_and_dispatch() {
+        let root = temp_workspace("subset");
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+        let read = tool_catalog::find("read_file").unwrap();
+        let provider = BuiltinProvider::with_descriptors_at(&root, vec![read]).unwrap();
+        assert_eq!(provider.descriptors().len(), 1);
+        assert_eq!(provider.list_tools().len(), 1);
+        assert_eq!(provider.list_tools()[0].name, "read_file");
+        let read_outcome = provider.dispatch("read_file", &json!({"path": "note.txt"}));
+        assert!(!read_outcome.is_error, "{:?}", read_outcome.content);
+        let unknown = provider.dispatch("write_file", &json!({"path": "x", "content": "y"}));
+        assert!(unknown.is_error);
+        assert_eq!(unknown.content.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn with_descriptors_rejects_a_name_without_a_handler() {
+        let mut descriptor = tool_catalog::find("read_file").unwrap();
+        descriptor.name = "not_a_builtin".into();
+        let error = match BuiltinProvider::with_descriptors(vec![descriptor]) {
+            Ok(_) => panic!("a descriptor without a handler must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("not_a_builtin"));
+    }
+}

@@ -300,6 +300,7 @@ dependencies = [
  "axum",
  "harness-artifact",
  "harness-core",
+ "harness-guard",
  "harness-loop",
  "harness-provider",
  "harness-sandbox",
@@ -312,9 +313,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-desktop"
+version = "0.1.0"
+dependencies = [
+ "harness-daemon",
+ "harness-provider",
+ "harness-schema",
+ "harness-sim",
+ "harness-tools",
+ "serde_json",
+]
+
+[[package]]
 name = "harness-eval"
 version = "0.1.0"
 dependencies = [
+ "harness-artifact",
  "harness-core",
  "harness-loop",
  "harness-sandbox",
@@ -408,6 +422,7 @@ dependencies = [
 name = "harness-tools"
 version = "0.1.0"
 dependencies = [
+ "harness-guard",
  "harness-protocol",
  "harness-sandbox",
  "harness-schema",
