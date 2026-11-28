@@ -37,15 +37,34 @@
           <label>Harness
             <select id="chat-harness" aria-label="harness bundle"></select>
           </label>
+          <label>Session
+            <select id="chat-session-select" aria-label="resume session"></select>
+          </label>
           <button type="button" id="chat-new" class="ghost">New session</button>
           <button type="button" id="chat-sim" class="ghost">View SIM</button>
         </div>
         <div id="chat-log" class="chat-log box">
           <p class="muted">Ask for a change, a diagnosis, or a test run. Tools operate on this repository.</p>
         </div>
+        <div id="chat-approval" class="approval hidden" role="region" aria-label="approval required">
+          <div class="approval-copy">
+            <strong>Approval required</strong>
+            <div id="chat-approval-hint" class="small muted"></div>
+          </div>
+          <label class="approval-prefix">Prefix
+            <input id="chat-approval-prefix" autocomplete="off" placeholder="e.g. /workspace/src" />
+          </label>
+          <div class="approval-actions">
+            <button type="button" id="chat-approve">Approve &amp; retry</button>
+            <button type="button" id="chat-deny" class="ghost">Deny</button>
+          </div>
+        </div>
         <form id="chat-form" class="chat-form">
           <textarea id="chat-prompt" rows="3" placeholder="e.g. find why the schema test fails and fix it" aria-label="prompt"></textarea>
-          <button type="submit">Send</button>
+          <div class="chat-actions">
+            <button type="submit" id="chat-send">Send</button>
+            <button type="button" id="chat-stop" class="ghost" disabled>Stop</button>
+          </div>
         </form>
         <div id="chat-status" class="muted"></div>
       </section>
@@ -53,6 +72,9 @@
       <section id="panel-runs" class="panel">
         <div class="split">
           <aside>
+            <h2>Session</h2>
+            <select id="runs-session-select" class="wide" aria-label="session"></select>
+            <div id="runs-session" class="box muted small runs-session">Choose a session to inspect its stored summary.</div>
             <h2>Runs</h2>
             <ul id="run-list" class="list"></ul>
           </aside>

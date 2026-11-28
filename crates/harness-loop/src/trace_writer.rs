@@ -13,6 +13,7 @@ pub struct TraceWriter {
     path: PathBuf,
     file: File,
     schema: Value,
+    patterns: Vec<String>,
 }
 
 impl TraceWriter {
@@ -27,7 +28,17 @@ impl TraceWriter {
         let schema = schema_document::document("harness/trace-record.schema.json")
             .expect("trace schema is embedded");
         let _ = run_id;
-        Ok(Self { path, file, schema })
+        Ok(Self {
+            path,
+            file,
+            schema,
+            patterns: Vec::new(),
+        })
+    }
+
+    /// Bundle-specific patterns apply on top of the built-in credential rules.
+    pub fn set_redaction_patterns(&mut self, patterns: Vec<String>) {
+        self.patterns = patterns;
     }
 
     pub fn path(&self) -> &Path {
@@ -35,8 +46,9 @@ impl TraceWriter {
     }
 
     pub fn write(&mut self, record: &TraceRecord) -> std::io::Result<()> {
-        let value = serde_json::to_value(record)
+        let mut value = serde_json::to_value(record)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        redact_value(&mut value, &self.patterns);
         if let Err(errors) = validate(&self.schema, &value) {
             let detail = errors
                 .iter()
@@ -50,5 +62,47 @@ impl TraceWriter {
         }
         writeln!(self.file, "{value}")?;
         self.file.flush()
+    }
+}
+
+fn redact_value(value: &mut Value, patterns: &[String]) {
+    match value {
+        Value::String(text) => {
+            let (clean, _) = harness_guard::redact(text);
+            let (clean, _) = harness_guard::redact_patterns(&clean, patterns);
+            *text = clean;
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_value(value, patterns);
+            }
+        }
+        Value::Object(fields) => {
+            for value in fields.values_mut() {
+                redact_value(value, patterns);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redaction_walks_nested_trace_values() {
+        let mut value = json!({
+            "text": "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
+            "nested": [{"detail": "custom-secret"}]
+        });
+        redact_value(&mut value, &["custom-[a-z]+".into()]);
+        let text = value.to_string();
+        assert!(
+            !text.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"),
+            "{text}"
+        );
+        assert!(!text.contains("custom-secret"), "{text}");
     }
 }

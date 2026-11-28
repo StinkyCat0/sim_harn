@@ -25,6 +25,17 @@ pub fn run_split(
     split: SplitName,
     policies: &dyn CasePolicy,
 ) -> std::io::Result<EvalReport> {
+    run_split_with_harness(project_root, split, None, policies)
+}
+
+/// Same as `run_split`, but every case executes through the given harness
+/// bundle when one is supplied.
+pub fn run_split_with_harness(
+    project_root: &Path,
+    split: SplitName,
+    harness: Option<&Path>,
+    policies: &dyn CasePolicy,
+) -> std::io::Result<EvalReport> {
     let started = Instant::now();
     let ids = split::load(project_root, split)?;
     let suite_run_id = new_run_id();
@@ -34,7 +45,14 @@ pub fn run_split(
         let case = eval_case::load(&eval_case::case_path(project_root, id.as_str()))?;
         let run_id = new_run_id();
         let policy = policies.for_case(&case);
-        let outcome = case_runner::run_case(project_root, &case, &run_id, index as u64, policy)?;
+        let outcome = case_runner::run_case_with_harness(
+            project_root,
+            &case,
+            &run_id,
+            index as u64,
+            harness,
+            policy,
+        )?;
         cases.push(outcome.result);
     }
 

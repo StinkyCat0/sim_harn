@@ -27,10 +27,11 @@ mean a hosted benchmark score; none are wired.
 | `cargo run -p xtask -- all` | 7/7 stages green |
 | Workspace tests | green (`cargo test --workspace`) |
 | Scripted evolve suite | `8/8  score 100.00` |
-| Chat (CLI + UI) | model-backed, tools, multi-turn sessions, traced |
+| Chat (CLI + web UI) | model-backed, tools, multi-turn sessions, jobs, approvals, undo |
+| Native desktop | GTK3 window over the same crates; no HTTP hop |
 | Session SIM | one problem per chat session, one attempt per turn |
-| Release binary | `sim_harn` links and runs |
-| Model-backed path | wired and unit-tested; not called without a key |
+| Release binaries | `sim_harn` and `sim_harn-desktop` link and run |
+| Model-backed path | wired, unit-tested, and exercised with a real provider on this host |
 | Sandbox | bubblewrap when available; honest `Restricted` fallback |
 | Hosted benchmarks | deliberately absent |
 
@@ -40,17 +41,35 @@ mean a hosted benchmark score; none are wired.
 export PATH="$HOME/.cargo/bin:$PATH"
 cd sim_harm
 
-cargo build --release -p harness-cli     # or: cargo run -p xtask -- build
+cargo build --release -p harness-cli -p harness-desktop
 ./target/release/sim_harn init           # harness/coding-default/
 export DEEPSEEK_API_KEY=...              # or OPENAI_API_KEY / ANTHROPIC_API_KEY
 ./target/release/sim_harn chat           # interactive coding session
+./target/release/sim_harn desktop        # native GTK window
+./target/release/sim_harn desktop --browser
 ./target/release/sim_harn run \
   --task "survey the workspace" \
   --harness harness/coding-default \
   --policy scripted
 ./target/release/sim_harn eval --split evolve   # 8/8  score 100.00
+./target/release/sim_harn improve --rounds 3 --harness harness/coding-default
 ./target/release/sim_harn serve                 # http://127.0.0.1:7411
 ```
+
+The native desktop needs GTK3 development headers at build time:
+
+```bash
+# Ubuntu / Debian
+sudo apt install libgtk-3-dev bubblewrap
+# Fedora
+sudo dnf install gtk3-devel bubblewrap
+# Arch / CachyOS
+sudo pacman -S --needed gtk3 bubblewrap base-devel
+```
+
+`./install.sh` builds both release binaries, installs `sim_harn`,
+`sim_harn-desktop`, the icon, and a desktop entry whose `Exec` is the native
+window. `./install.sh --uninstall` removes them.
 
 The narrated pipeline is:
 
@@ -98,7 +117,8 @@ before it is written. A trace that cannot satisfy the schema is not written.
 |---|---|
 | `sim_harn init [--id <bundleId>] [--domain <domain>]` | writes `harness/<id>/{harness.json,prompts/system.md,prompts/task.md}` and prints the digest |
 | `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
-| `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger |
+| `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger; adopts the bundle's prompt, tools, budget, and guard policy |
+| `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies |
 | `sim_harn eval --split evolve\|heldOut` | runs the scripted suite and writes an eval report plus an index line |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
@@ -106,9 +126,9 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn provider show\|test\|set` | reports/validates the configured provider and subscription logins; never prints a key or token |
 | `sim_harn login anthropic\|openai [--device]` | attaches a Claude Pro/Max or ChatGPT Plus/Pro subscription (OAuth) instead of an API key |
 | `sim_harn logout anthropic\|openai` | forgets that subscription's tokens |
-| `sim_harn tool-serve --provider builtin\|echo` | serves HMP on stdin/stdout; stdout is protocol only |
-| `sim_harn serve` | daemon on `SIM_HARN_PORT`, default 7411 |
-| `sim_harn desktop` | ephemeral port + browser window, own profile where Chromium-family |
+| `sim_harn tool-serve --provider builtin\|echo` | serves HMP on stdin/stdout; stdout is protocol only; the builtin server enforces the guard |
+| `sim_harn serve` | web UI on `SIM_HARN_PORT`, default 7411 |
+| `sim_harn desktop [--browser]` | native GTK window (default); `--browser` uses the ephemeral-port web UI |
 
 Exit codes: `0` ok, `2` usage, `3` run failed, `4` guard denied, `5` approval
 required. `run` returns 4/5 when the run completed but recorded a denial or an
@@ -145,9 +165,11 @@ optional). Every preset is editable.
 
 Each preset carries its model's `contextWindow` and uses the model's largest
 reply as `maxTokens` (e.g. Claude Sonnet: 200,000 / 64,000; gpt-5.2-codex:
-400,000 / 128,000). Model-backed `chat` and `run` give the prompt the whole
-window minus `maxTokens` (at most half the window), and size tool results and
-the total-token ceiling from it. Override either with
+400,000 / 128,000). Model-backed `chat` and `run` use the smaller of the
+bundle's context ceiling and the model's window, keep `maxTokens` free for the
+reply (at most half the window), and size tool results from the rest. The seed
+bundle's ceiling is 1,048,576 tokens, so the model's window decides unless a
+bundle lowers it. Override with
 `sim_harn provider set --context-window N --max-tokens N`; an older
 `provider.json` without `contextWindow` takes its preset's.
 
@@ -201,7 +223,14 @@ you> find why the schema test fails and fix it
   `write_file`, `list_dir`, `search`, `shell`.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
-- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/exit`.
+- Commands: `/help`, `/new`, `/session`, `/model`, `/sim`, `/history`,
+  `/approve <prefix>`, `/undo`, `/files`, `/exit`; `!!` repeats the last input
+  and `!N` repeats history entry N. Input history persists in
+  `.sim_harn/chat_history` (mode 0600).
+- The CLI and web UI run chat turns as daemon jobs: the web UI shows live
+  steps, offers Stop, and persists the session id so a page reload can resume it.
+- `/approve` stores an operator grant on the session; `/undo` restores the
+  snapshot taken before the last turn. The web UI exposes both.
 - Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
   `View SIM` in the UI opens the session ledger: one problem named from the
   first task, one attempt per turn, accepted/passed/tool counts, provenance.
@@ -214,39 +243,65 @@ Shell guard rules still apply: destructive commands are denied or require
 approval; the loop records the denial as an error tool result instead of
 running it.
 
-The same surface is in the GUI: the **Chat** tab is the first tab when you open
-`sim_harn desktop` or `sim_harn serve`.
+The same surface is in the GUI. `sim_harn desktop` launches the native GTK3
+window, which links the harness crates directly and has no HTTP daemon in the
+path. `sim_harn desktop --browser` starts the embedded web UI on an ephemeral
+port instead.
 
-## Inspector UI
+## Desktop and inspector UI
 
-`sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. `sim_harn
-desktop` binds an ephemeral port and launches, in order: `$SIM_HARN_BROWSER`,
-Chromium-family with `--app` and a private profile, Firefox, then `xdg-open`.
-There is no GTK/Qt/Electron dependency, which is what keeps the Fedora and
-Ubuntu story to "a browser exists".
+The native window is the desktop build: one process, four tabs (Chat, Runs,
+SIM, Provider), GTK3 over hand-written FFI, no Electron or browser dependency.
+It needs GTK3 at build time and a display at run time. The Chat tab runs the
+same full loop, keeps the session in memory, and has Send/Stop with a live
+status line for thinking, tool steps, completion, and errors.
+
+`sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. The web UI
+adds the inspector tabs: Runs, Evals, SIM, Sandbox, and Provider.
 
 Routes:
 
 | Route | Contents |
 |---|---|
 | `/api/health` | name/version |
+| `/api/token` | per-process POST token; the UI fetches it once |
 | `/api/provider` GET/POST | configured provider state; save preset/model/base/key |
 | `/api/provider/test` POST | one blocking completion |
 | `/api/tools` | built-in descriptors |
 | `/api/harnesses` | bundle names for the chat selector |
-| `/api/chat` POST | one model-backed turn: tools, session, trace, SIM attempt |
+| `/api/chat` POST | one synchronous model-backed turn |
+| `/api/chat/jobs` POST | start a chat job; returns `jobId`; `GET /api/chat/jobs/{id}` polls status, steps, and outcome |
+| `/api/chat/jobs/{id}/cancel` POST | cooperative cancel; the loop stops after the current tool call |
+| `/api/sessions` | session id, update time, grants, whether an undo snapshot exists |
+| `/api/sessions/{id}` | stored transcript and readable history |
+| `/api/sessions/{id}/approve` POST | store an operator grant (tool name or command prefix) |
+| `/api/sessions/{id}/undo` POST | restore the snapshot from before the last turn |
 | `/api/runs`, `/api/runs/{id}`, `/api/runs/{id}/trace` | run list, manifest, trace text |
 | `/api/evals`, `/api/evals/{id}` | report list/detail |
 | `/api/sim/{run}` | SIM ledger |
 | `/api/sandbox`, `/api/sandbox/exec` | capabilities/usage/snapshots; run a command |
 
-UI tabs: Chat (prompt + tool steps), Runs (manifest + trace table), Evals
-(cases and checks), SIM (problem → attempts, aliases, `carriedFrom`), Sandbox,
-Provider. A stored key is never sent back to the page.
+UI tabs: Chat (prompt, live tool steps, approval/undo, stop), Runs (manifest +
+trace table), Evals (cases and checks), SIM (problem → attempts, aliases,
+`carriedFrom`), Sandbox, Provider. The Chat tab's session picker resumes any
+stored session; the selected id survives a page reload. A stored key is never
+sent back to the page.
 
-`install.sh` builds `-p harness-cli`, installs `sim_harn` to `$XDG_BIN_HOME` or
-`~/.local/bin`, the SVG icon, and a `.desktop` entry; `update-desktop-database`
-is optional. `./install.sh --uninstall` removes them.
+Every `POST /api/*` requires `X-Sim-Harn-Token`; the UI fetches the token from
+`GET /api/token` once. This blocks cross-site POSTs from a browser tab that
+cannot read the same-origin token. It is not user authentication: any local
+process that can reach the loopback port can fetch it.
+
+```bash
+token=$(curl -s http://127.0.0.1:7411/api/token | jq -r .token)
+curl -s -X POST http://127.0.0.1:7411/api/provider/test \
+  -H "x-sim-harn-token: $token" -H 'content-type: application/json' -d '{}'
+```
+
+`install.sh` builds `-p harness-cli -p harness-desktop`, installs both binaries
+to `$XDG_BIN_HOME` or `~/.local/bin`, the SVG icon, and a `.desktop` entry whose
+`Exec` is the native window; `update-desktop-database` is optional.
+`./install.sh --uninstall` removes them.
 
 ## HMP: the tool protocol
 
@@ -284,7 +339,9 @@ harness/<bundleId>/            harness.json + prompts/{system,task}.md
   evals/index.jsonl            append-only report index
   sim/<runId>.json             one SIM ledger per run/arm
   approvals.jsonl              append-only approvals
-  sessions/ tmp/               reserved
+  sessions/<id>.json           chat transcript, grants, undo snapshot name
+  snapshots/                   per-turn file baselines for undo
+  tmp/                         transient worker state
 ```
 
 The event log is append-only; a compaction is an event, so history cannot be
@@ -491,7 +548,7 @@ is 11 MB / 107 `.crate` archives; it is not committed.
 ## Repository map
 
 ```text
-crates/            one crate per layer (15 including xtask)
+crates/            one crate per layer (16 including xtask)
 schema/v1/         JSON Schema 2020-12 boundary objects
 fixtures/v1/       valid and per-keyword invalid fixtures
 evals/             cases/, splits/{evolve,heldout}.json
@@ -504,16 +561,33 @@ xtask via crates/xtask   narrated stages
 
 ## Known limits
 
-- Chat runs synchronously and does not stream tokens; a long tool-using turn
-  waits for the final report. It edits the repository you start it in.
+- Chat runs are synchronous inside the loop. The web UI streams steps and can
+  cancel between tool calls; the native window shows the final report and can
+  cancel between tool calls. Token-by-token streaming is not implemented.
+  It edits the repository you start it in.
 - The session SIM is a work ledger in the SIM shape (domain `interactive`), not
   the paper's harness-editing evidence. Harness rounds are the paper path.
-- The eval suite is scripted; model-backed improvement is not automatically
-  measured. `sim_harn provider test` and chat are manual.
-- The UI was visually checked on this host; Fedora/Ubuntu support is a packaging
-  claim (XDG paths, browser fallback), not a tested distro matrix.
+- The eval suite is scripted for `sim_harn eval`; `sim_harn improve` evaluates
+  candidates with the configured model policy, which is slower and costs tokens.
+  `provider test` and chat are the manual provider checks.
+- A real provider was exercised on this host for chat and `improve` (model
+  eval and proposer); no hosted benchmark was run, so the reported scores are
+  local-suite scores only.
+- The daemon binds loopback and requires a per-process POST token, but that is
+  CSRF protection, not user authentication. Any local process that can reach the
+  port can fetch the token; do not expose it on a network interface.
+- The tool guard is a policy layer, not an OS sandbox. It runs before tools and
+  again inside `tool-serve`; the shell sandbox still depends on bubblewrap
+  capabilities, and `Restricted` means exactly that.
+- Chat session JSON and trace records are scrubbed with built-in credential
+  patterns and the bundle's redaction patterns before they are written.
+  `report.json` and raw tool output that another consumer copies elsewhere may
+  still contain secrets; redaction also covers model context and arguments.
+- The native desktop was visually checked on this host; Ubuntu, Fedora,
+  Arch/CachyOS support is a packaging claim (GTK3 headers, XDG paths), not a
+  tested distro matrix.
 - `sim_harn run --split` records the intended split in the manifest; only `eval`
-  executes a split.
+  and `improve` execute a split.
 - `sim continue` copies the ledger and records the target manifest; the first
   target round is a separate call to `harness_sim::run_round` (there is no
   `sim round` CLI subcommand yet), as in the paper's target RSI.

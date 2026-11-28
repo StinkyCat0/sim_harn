@@ -4,7 +4,7 @@
 //! shared. Restore writes every manifest entry back and deletes files that were
 //! not in the snapshot, so "restore" means the workspace as it was, not a merge.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,6 +155,36 @@ impl Sandbox {
         }
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         out
+    }
+
+    /// Relative paths whose content differs between two snapshots — added,
+    /// removed, or rewritten. Sorted and deduplicated.
+    pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, SandboxError> {
+        let before = self.read_manifest(from)?;
+        let after = self.read_manifest(to)?;
+        let before: BTreeMap<&str, &str> = before
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.hash.as_str()))
+            .collect();
+        let after: BTreeMap<&str, &str> = after
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.hash.as_str()))
+            .collect();
+
+        let mut changed = BTreeSet::new();
+        for (path, hash) in &before {
+            if after.get(path) != Some(hash) {
+                changed.insert((*path).to_string());
+            }
+        }
+        for path in after.keys() {
+            if !before.contains_key(path) {
+                changed.insert((*path).to_string());
+            }
+        }
+        Ok(changed.into_iter().collect())
     }
 
     pub fn restore(&self, id: &str) -> Result<RestoreReport, SandboxError> {
@@ -406,6 +436,31 @@ mod tests {
             b"nested"
         );
         assert!(!tmp.path().join("added.txt").exists());
+    }
+
+    #[test]
+    fn changed_files_reports_written_added_and_removed() {
+        let tmp = TempWorkspace::new("snapshot-diff");
+        std::fs::write(tmp.path().join("keep.txt"), b"same").unwrap();
+        std::fs::write(tmp.path().join("edit.txt"), b"before").unwrap();
+        std::fs::write(tmp.path().join("gone.txt"), b"removed").unwrap();
+        let sandbox = restricted(tmp.path());
+        let before = sandbox.snapshot("chat-example").unwrap();
+
+        std::fs::write(tmp.path().join("edit.txt"), b"after").unwrap();
+        std::fs::write(tmp.path().join("new.txt"), b"new").unwrap();
+        std::fs::remove_file(tmp.path().join("gone.txt")).unwrap();
+        let after = sandbox.snapshot("chat-example-after").unwrap();
+
+        assert_eq!(
+            sandbox.changed_files(&before.id, &after.id).unwrap(),
+            vec!["edit.txt", "gone.txt", "new.txt"]
+        );
+        assert!(sandbox
+            .changed_files(&before.id, &before.id)
+            .unwrap()
+            .is_empty());
+        assert!(sandbox.changed_files(&before.id, "missing").is_err());
     }
 
     #[test]

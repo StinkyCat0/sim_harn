@@ -125,9 +125,37 @@ pub fn run_case(
     index: u64,
     policy: Box<dyn Policy>,
 ) -> std::io::Result<CaseOutcome> {
+    run_case_with_harness(project_root, case, run_id, index, None, policy)
+}
+
+/// Same as `run_case`, but optionally executes the case through a harness
+/// bundle: its prompt policy, tool catalog, middleware verdicts, and budget.
+pub fn run_case_with_harness(
+    project_root: &Path,
+    case: &EvalCase,
+    run_id: &RunId,
+    index: u64,
+    harness: Option<&Path>,
+    policy: Box<dyn Policy>,
+) -> std::io::Result<CaseOutcome> {
     let started = Instant::now();
+    let profile = match harness {
+        Some(root) => Some(harness_artifact::load_profile(root).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {error}", root.display()),
+            )
+        })?),
+        None => None,
+    };
+
     let fixture = WorkspaceFixture::materialize(project_root, case, index)?;
-    let dispatcher = BuiltinProvider::new(fixture.path())?;
+    let dispatcher = match &profile {
+        Some(profile) => {
+            BuiltinProvider::with_descriptors_at(fixture.path(), profile.tools.clone())?
+        }
+        None => BuiltinProvider::new(fixture.path())?,
+    };
     let sandbox = dispatcher.sandbox_arc();
     let run_dir = project_root
         .join(".sim_harn")
@@ -147,34 +175,57 @@ pub fn run_case(
         },
     )?;
 
-    ctx.config = Config {
-        system_prompt: "You are a coding agent inside a disposable workspace. Read before editing, use the narrowest tool that fits, and never claim a result you did not observe.".into(),
-        budget_tokens: 4096,
-        reserve_tokens: 256,
-        max_tool_tokens: 1200,
-        summarize_batch: 6,
-        summary_max_tokens: 220,
-        keep_recent: 4,
-        ..Config::default()
-    };
-    ctx.budget = Budget {
-        max_turns: case.max_turns,
-        max_tool_calls: 24,
-        max_context_tokens: 8192,
-        max_total_tokens: 120_000,
-        max_seconds: 60,
-        max_depth: 2,
-        stall_after: 3,
-    };
-    ctx.verifiers = case
-        .checks
-        .iter()
-        .filter(|check| check.kind == CheckKind::Verifier)
-        .filter_map(|check| check.spec.command.clone())
-        .collect();
+    match &profile {
+        Some(profile) => {
+            ctx.config = Config {
+                system_prompt: profile.system_prompt.clone(),
+                budget_tokens: profile.context_budget_tokens,
+                reserve_tokens: profile.reserve_tokens,
+                ..Config::default()
+            };
+            ctx.budget = profile.budget.clone();
+            // The case caps the turn count; a harness bundle may cap it lower.
+            ctx.budget.max_turns = case.max_turns.min(profile.budget.max_turns);
+            ctx.verifiers = if profile.verification {
+                verifier_commands(case)
+            } else {
+                Vec::new()
+            };
+            ctx.redact_patterns = profile.redaction_patterns.clone();
+            ctx.trace
+                .set_redaction_patterns(profile.redaction_patterns.clone());
+            ctx.guard.soft_guard = profile.soft_guard;
+        }
+        None => {
+            ctx.config = Config {
+                system_prompt: "You are a coding agent inside a disposable workspace. Read before editing, use the narrowest tool that fits, and never claim a result you did not observe.".into(),
+                budget_tokens: 4096,
+                reserve_tokens: 256,
+                max_tool_tokens: 1200,
+                summarize_batch: 6,
+                summary_max_tokens: 220,
+                keep_recent: 4,
+                ..Config::default()
+            };
+            ctx.budget = Budget {
+                max_turns: case.max_turns,
+                max_tool_calls: 24,
+                max_context_tokens: 8192,
+                max_total_tokens: 120_000,
+                max_seconds: 60,
+                max_depth: 2,
+                stall_after: 3,
+            };
+            ctx.verifiers = verifier_commands(case);
+        }
+    }
 
+    let prompt = match &profile {
+        Some(profile) => profile.task_prompt(&case.task),
+        None => case.task.clone(),
+    };
     let mut policy = policy;
-    let report = run_loop(&case.task, &mut ctx, policy.as_mut());
+    let report = run_loop(&prompt, &mut ctx, policy.as_mut());
     let checks = check::evaluate(case, &report, fixture.path(), &sandbox);
     let passed = checks.iter().all(|check| check.passed);
     let result = CaseResult {
@@ -188,6 +239,14 @@ pub fn run_case(
         checks,
     };
     Ok(CaseOutcome { result, report })
+}
+
+fn verifier_commands(case: &EvalCase) -> Vec<String> {
+    case.checks
+        .iter()
+        .filter(|check| check.kind == CheckKind::Verifier)
+        .filter_map(|check| check.spec.command.clone())
+        .collect()
 }
 
 fn status_label(report: &RunReport) -> String {

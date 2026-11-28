@@ -15,6 +15,7 @@ members = [
     "crates/harness-artifact",
     "crates/harness-sim",
     "crates/harness-daemon",
+    "crates/harness-desktop",
     "crates/harness-cli",
 ]
 

@@ -27,9 +27,14 @@ pub struct ApprovalLedger {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LedgerLine {
-    step_id: StepId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_id: Option<StepId>,
     decision: Decision,
     at: i64,
+    /// The session/grant scope this decision applies to, when it is not tied
+    /// to a single step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -56,11 +61,41 @@ impl ApprovalLedger {
     /// Append a decision and flush it to disk before returning.
     pub fn record(&mut self, step_id: &StepId, decision: Decision) -> io::Result<()> {
         let line = LedgerLine {
-            step_id: step_id.clone(),
+            step_id: Some(step_id.clone()),
             decision,
             at: now_ms(),
+            scope: None,
         };
-        let mut encoded = serde_json::to_vec(&line).map_err(io::Error::other)?;
+        self.write_line(&line)
+    }
+
+    /// Record an operator grant for a whole session scope: a tool name or a
+    /// command prefix the guard should accept without asking again.
+    pub fn grant(&mut self, prefix: &str) -> io::Result<()> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "approval prefix must not be empty",
+            ));
+        }
+        if prefix.chars().count() > 200 || prefix.contains(['\n', '\r']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "approval prefix is too long or contains a newline",
+            ));
+        }
+        let line = LedgerLine {
+            step_id: None,
+            decision: Decision::Granted,
+            at: now_ms(),
+            scope: Some(prefix.to_string()),
+        };
+        self.write_line(&line)
+    }
+
+    fn write_line(&self, line: &LedgerLine) -> io::Result<()> {
+        let mut encoded = serde_json::to_vec(line).map_err(io::Error::other)?;
         encoded.push(b'\n');
 
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
@@ -81,7 +116,7 @@ impl ApprovalLedger {
                 continue;
             }
             if let Ok(entry) = serde_json::from_str::<LedgerLine>(line) {
-                if entry.step_id == *step_id {
+                if entry.step_id.as_ref() == Some(step_id) {
                     found = Some(entry.decision);
                 }
             }
@@ -125,6 +160,27 @@ mod tests {
         assert_eq!(line["stepId"], "run-1700000000000-a1b2c3:t1:s2");
         assert_eq!(line["decision"], "denied");
         assert!(line["at"].is_i64());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn grants_are_scoped_and_do_not_resolve_step_lookups() {
+        let root = scratch_root("grant");
+        let step = StepId::parse("run-1700000000000-a1b2c3:t1:s1").unwrap();
+        let mut ledger = ApprovalLedger::open(&root).unwrap();
+        ledger.grant("git push").unwrap();
+        assert!(ledger.grant("   ").is_err());
+
+        let raw = fs::read_to_string(ledger.path()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(line["decision"], "granted");
+        assert_eq!(line["scope"], "git push");
+        assert!(
+            line["stepId"].is_null(),
+            "grant is not tied to a step: {line}"
+        );
+        assert_eq!(ledger.lookup(&step), None);
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use harness_schema::{schema_document, validate, EvalReport, RunId};
+use harness_schema::{schema_document, validate, BundleId, EvalReport, RunId};
 
+use crate::case_runner::run_case_with_harness;
 use crate::split::{self, SplitName};
-use crate::suite::run_split;
-use crate::ScriptedCases;
+use crate::suite::{new_run_id, run_split, run_split_with_harness};
+use crate::{eval_case, CasePolicy, ScriptedCases};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -63,6 +64,61 @@ fn scripted_evolve_split_scores_eight_of_eight() {
     let stored: EvalReport =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(stored.passed, 8);
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+fn seed_harness(project: &Path) -> PathBuf {
+    let id = BundleId::parse("scripted-eval").unwrap();
+    harness_artifact::bundle_layout::init_bundle(project, &id, "coding_source").unwrap()
+}
+
+#[test]
+fn scripted_evolve_split_with_a_bundle_scores_eight_of_eight() {
+    let project = temp_project("bundle-evolve");
+    copy_tree(&repo_root().join("evals"), &project.join("evals"));
+    let harness = seed_harness(&project);
+
+    let report =
+        run_split_with_harness(&project, SplitName::Evolve, Some(&harness), &ScriptedCases)
+            .unwrap();
+    assert_eq!(report.total, 8, "{report:?}");
+    assert_eq!(report.passed, 8, "{:?}", report.cases);
+    assert_eq!(report.score, 100.0);
+
+    let baseline =
+        run_split_with_harness(&project, SplitName::Evolve, None, &ScriptedCases).unwrap();
+    assert_eq!(baseline.passed, 8, "{:?}", baseline.cases);
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn bundle_budget_max_turns_one_stops_a_non_finishing_case() {
+    let project = temp_project("bundle-budget");
+    let harness = seed_harness(&project);
+    let bundle_path = harness.join("harness.json");
+    let mut bundle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    bundle["budget"]["maxTurns"] = serde_json::json!(1);
+    std::fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+
+    let case = eval_case::load(&repo_root().join("evals/cases/edit_and_verify.json")).unwrap();
+    let policy = ScriptedCases.for_case(&case);
+    let outcome =
+        run_case_with_harness(&project, &case, &new_run_id(), 0, Some(&harness), policy).unwrap();
+    assert_eq!(
+        outcome.result.turns, 1,
+        "bundle cap must stop the scripted case after one turn: {:?}",
+        outcome.result
+    );
+    assert!(!outcome.result.passed, "{:?}", outcome.result);
+
+    let policy = ScriptedCases.for_case(&case);
+    let baseline = run_case_with_harness(&project, &case, &new_run_id(), 1, None, policy).unwrap();
+    assert!(
+        baseline.result.turns > 1,
+        "without the bundle the same script runs past one turn: {:?}",
+        baseline.result
+    );
     std::fs::remove_dir_all(project).unwrap();
 }
 

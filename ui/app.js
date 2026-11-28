@@ -1,10 +1,24 @@
 const $ = (selector) => document.querySelector(selector);
 const state = { presets: [], provider: null, run: null };
+let apiToken = null;
+
+async function daemonToken() {
+  if (apiToken) return apiToken;
+  const response = await fetch("/api/token");
+  if (!response.ok) throw new Error(`token: ${response.status}`);
+  const body = await response.json();
+  apiToken = body.token;
+  return apiToken;
+}
 
 async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.body) headers.set("content-type", "application/json");
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET") headers.set("x-sim-harn-token", await daemonToken());
   const response = await fetch(path, {
-    headers: options.body ? { "content-type": "application/json" } : undefined,
     ...options,
+    headers,
   });
   const text = await response.text();
   let body;
@@ -44,12 +58,126 @@ function status(ok, text) {
 }
 
 /* chat */
+const JOB_POLL_MS = 600;
 const chatState = {
   session: localStorage.getItem("simHarn.session") || null,
+  sessions: [],
+  job: null,
+  cancelAt: 0,
+  lastPrompt: null,
+  approval: null,
+  busy: false,
 };
 
-if (chatState.session) {
-  $("#chat-session").textContent = chatState.session;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function formatWhen(value) {
+  if (value === undefined || value === null || value === "") return "";
+  const raw = Number(value);
+  if (!Number.isFinite(raw)) return String(value);
+  const date = new Date(raw > 1e12 ? raw : raw * 1000);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+}
+
+function renderSessionBadge() {
+  const badge = $("#chat-session");
+  if (badge) badge.textContent = chatState.session || "new session";
+}
+
+function setSession(id) {
+  chatState.session = id || null;
+  if (chatState.session) localStorage.setItem("simHarn.session", chatState.session);
+  else localStorage.removeItem("simHarn.session");
+  renderSessionBadge();
+  const select = $("#chat-session-select");
+  if (select) select.value = chatState.session || "";
+}
+
+function sessionOption(item) {
+  const bits = [item.id];
+  if (item.hasSnapshot) bits.push("snapshot");
+  if (Array.isArray(item.grants) && item.grants.length) bits.push(`${item.grants.length} grant(s)`);
+  const when = formatWhen(item.updatedAt);
+  return `<option value="${escapeHtml(item.id)}">${escapeHtml(bits.join(" · "))}${
+    when ? ` — ${escapeHtml(when)}` : ""
+  }</option>`;
+}
+
+function renderSessionOptions() {
+  const sessions = chatState.sessions || [];
+  const chatSelect = $("#chat-session-select");
+  let options = `<option value="">new session</option>` + sessions.map(sessionOption).join("");
+  if (chatState.session && !sessions.some((item) => item.id === chatState.session)) {
+    options += `<option value="${escapeHtml(chatState.session)}">${escapeHtml(chatState.session)} (current)</option>`;
+  }
+  chatSelect.innerHTML = options;
+  chatSelect.value = chatState.session || "";
+
+  const runsSelect = $("#runs-session-select");
+  const previous = runsSelect.value;
+  runsSelect.innerHTML = `<option value="">select a session</option>` + sessions.map(sessionOption).join("");
+  if (previous && sessions.some((item) => item.id === previous)) runsSelect.value = previous;
+}
+
+async function loadSessions() {
+  try {
+    const data = await api("/api/sessions");
+    chatState.sessions = Array.isArray(data) ? data : data && Array.isArray(data.sessions) ? data.sessions : [];
+  } catch {
+    chatState.sessions = [];
+  }
+  renderSessionOptions();
+}
+
+function renderSessionSummary(id) {
+  const target = $("#runs-session");
+  if (!id) {
+    target.textContent = "Choose a session to inspect its stored summary.";
+    return;
+  }
+  const item = (chatState.sessions || []).find((session) => session.id === id);
+  if (!item) {
+    target.textContent = "This session is no longer in the daemon list.";
+    return;
+  }
+  const parts = [`<div><code>${escapeHtml(item.id)}</code></div>`];
+  if (item.updatedAt) parts.push(`<div>updated ${escapeHtml(formatWhen(item.updatedAt))}</div>`);
+  parts.push(`<div>snapshot ${item.hasSnapshot ? "available" : "none"}</div>`);
+  if (Array.isArray(item.grants) && item.grants.length) {
+    parts.push(`<div>grants: ${item.grants.map((grant) => `<code>${escapeHtml(grant)}</code>`).join(" ")}</div>`);
+  }
+  const transcript = item.transcript || item.text || item.preview || item.lastText;
+  if (transcript) {
+    parts.push(`<pre class="session-text">${escapeHtml(transcript)}</pre>`);
+  } else {
+    parts.push(`<details><summary>raw summary</summary><pre>${pretty(item)}</pre></details>`);
+  }
+  target.innerHTML = parts.join("");
+}
+
+function clearTranscript(note) {
+  $("#chat-log").innerHTML = note ? `<p class="muted">${escapeHtml(note)}</p>` : "";
+}
+
+function setBusy(busy) {
+  chatState.busy = busy;
+  $("#chat-send").disabled = busy;
+  $("#chat-harness").disabled = busy;
+  $("#chat-session-select").disabled = busy;
+  if (!busy) $("#chat-stop").disabled = true;
+  $("#chat-prompt").disabled = false;
+}
+
+function endJob() {
+  chatState.job = null;
+  chatState.cancelAt = 0;
+  setBusy(false);
+}
+
+function hideApproval() {
+  chatState.approval = null;
+  $("#chat-approval").classList.add("hidden");
+  $("#chat-approval-prefix").value = "";
 }
 
 async function loadHarnesses() {
@@ -71,7 +199,55 @@ async function loadHarnesses() {
   }
 }
 
-function addMessage(role, text, steps = []) {
+function stepType(step) {
+  return step.kind || step.type || "step";
+}
+
+function renderSteps(container, steps) {
+  if (!container) return;
+  if (!steps || !steps.length) {
+    container.innerHTML = "";
+    return;
+  }
+  const rows = steps
+    .map((step) => {
+      const ok = step.ok === undefined || step.ok === null ? `<span class="muted">…</span>` : status(Boolean(step.ok), step.ok ? "ok" : "fail");
+      return `<tr>
+        <td><code>${escapeHtml(stepType(step))}</code></td>
+        <td>${ok}</td>
+        <td>${escapeHtml(step.label || "")}</td>
+        <td>${escapeHtml(String(step.detail || "").slice(0, 600))}</td>
+      </tr>`;
+    })
+    .join("");
+  container.innerHTML = `<table class="step-table">
+    <thead><tr><th>type</th><th>ok</th><th>label</th><th>detail</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+function renderOutcomeMeta(container, outcome) {
+  if (!container) return;
+  const bits = [];
+  if (outcome.status) bits.push(status(outcome.status !== "failed", outcome.status));
+  if (outcome.turns !== undefined) bits.push(`turns ${outcome.turns}`);
+  if (outcome.toolCalls !== undefined) bits.push(`tools ${outcome.toolCalls}`);
+  if (outcome.durationMs !== undefined) bits.push(`${outcome.durationMs} ms`);
+  if (outcome.blocked) bits.push(`${outcome.blocked} blocked`);
+  if (outcome.approvalsRequired) bits.push(`${outcome.approvalsRequired} approval(s)`);
+  container.innerHTML = `<div class="msg-meta-line muted small">${bits.join(" · ")}</div>`;
+  const files = Array.isArray(outcome.filesChanged) ? outcome.filesChanged : [];
+  if (files.length) {
+    const fileLine = document.createElement("div");
+    fileLine.className = "files-changed";
+    fileLine.innerHTML = `<span class="muted small">files changed</span> ${files
+      .map((path) => `<code>${escapeHtml(path)}</code>`)
+      .join(" ")}`;
+    container.appendChild(fileLine);
+  }
+}
+
+function addMessage(role, text, steps = [], outcome = null) {
   const log = $("#chat-log");
   const placeholder = log.querySelector("p.muted");
   if (placeholder) placeholder.remove();
@@ -83,31 +259,204 @@ function addMessage(role, text, steps = []) {
   const body = document.createElement("div");
   body.className = "body";
   body.textContent = text;
+  const stepsWrap = document.createElement("div");
+  stepsWrap.className = "live-steps";
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
   box.appendChild(who);
   box.appendChild(body);
-  if (steps.length) {
-    const details = document.createElement("details");
-    details.className = "steps";
-    const summary = document.createElement("summary");
-    summary.textContent = `${steps.length} step(s)`;
-    details.appendChild(summary);
-    const table = document.createElement("table");
-    table.className = "trace-table";
-    table.innerHTML = `<thead><tr><th>ok</th><th>kind</th><th>label</th><th>detail</th></tr></thead><tbody>${steps
-      .map(
-        (step) => `<tr>
-          <td>${status(step.ok, step.ok ? "ok" : "fail")}</td>
-          <td><code>${escapeHtml(step.kind)}</code></td>
-          <td>${escapeHtml(step.label)}</td>
-          <td>${escapeHtml((step.detail || "").slice(0, 400))}</td>
-        </tr>`,
-      )
-      .join("")}</tbody>`;
-    details.appendChild(table);
-    box.appendChild(details);
-  }
+  box.appendChild(stepsWrap);
+  box.appendChild(meta);
+  renderSteps(stepsWrap, steps);
+  if (outcome) renderOutcomeMeta(meta, outcome);
   log.appendChild(box);
   log.scrollTop = log.scrollHeight;
+  return { box, body, steps: stepsWrap, meta };
+}
+
+function normalizeJobSteps(job) {
+  if (!job) return [];
+  if (Array.isArray(job.steps)) return job.steps;
+  if (job.outcome && Array.isArray(job.outcome.steps)) return job.outcome.steps;
+  return [];
+}
+
+function showUndo(view, snapshotId) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "ghost undo-btn";
+  button.textContent = "Undo turn";
+  const note = document.createElement("span");
+  note.className = "muted small undo-note";
+  view.meta.appendChild(button);
+  view.meta.appendChild(note);
+  button.addEventListener("click", async () => {
+    const session = chatState.session;
+    if (!session) {
+      note.textContent = "no session to undo";
+      return;
+    }
+    button.disabled = true;
+    note.textContent = "restoring…";
+    try {
+      const result = await api(`/api/sessions/${encodeURIComponent(session)}/undo`, {
+        method: "POST",
+        body: "{}",
+      });
+      const restored = (result && (result.restored || result.snapshot || result.snapshotId)) || snapshotId;
+      note.textContent = `restored snapshot ${restored}`;
+      setChatStatus(`restored snapshot ${restored}`);
+      loadRuns();
+    } catch (error) {
+      note.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+}
+
+function showApproval(outcome) {
+  const steps = Array.isArray(outcome.steps) ? outcome.steps : [];
+  const guard = [...steps].reverse().find((step) => {
+    const type = stepType(step);
+    return /guard/i.test(type) || /approval|denied/i.test(String(step.detail || ""));
+  });
+  const hint = $("#chat-approval-hint");
+  if (guard) hint.textContent = `${stepType(guard)} · ${guard.label || ""}: ${String(guard.detail || "").slice(0, 600)}`;
+  else hint.textContent = `${outcome.approvalsRequired || 1} step(s) need approval before the turn can continue.`;
+  chatState.approval = {
+    sessionId: outcome.sessionId || chatState.session,
+    prompt: chatState.lastPrompt,
+  };
+  $("#chat-approval").classList.remove("hidden");
+  $("#chat-approval-prefix").value = "";
+  $("#chat-approval-prefix").focus();
+}
+
+function failTurn(view, message) {
+  view.body.classList.remove("muted");
+  view.body.textContent = message;
+  view.box.classList.add("system");
+  setChatStatus("failed");
+}
+
+function finishDone(job, view) {
+  const outcome = job.outcome || {};
+  renderSteps(view.steps, normalizeJobSteps(job));
+  view.body.classList.remove("muted");
+  view.body.textContent = outcome.text || outcome.reason || "(no reply)";
+  if (outcome.reason && outcome.text && outcome.reason !== outcome.text) {
+    const reason = document.createElement("div");
+    reason.className = "muted small";
+    reason.textContent = outcome.reason;
+    view.box.insertBefore(reason, view.meta);
+  }
+  renderOutcomeMeta(view.meta, outcome);
+  if (outcome.sessionId) {
+    setSession(outcome.sessionId);
+    loadSessions();
+  }
+  loadRuns();
+  const bits = [outcome.status || "done"];
+  if (outcome.turns !== undefined) bits.push(`${outcome.turns} turn(s)`);
+  if (outcome.toolCalls !== undefined) bits.push(`${outcome.toolCalls} tool(s)`);
+  if (outcome.durationMs !== undefined) bits.push(`${outcome.durationMs} ms`);
+  if (outcome.blocked) bits.push(`${outcome.blocked} blocked`);
+  if (outcome.approvalsRequired) bits.push(`${outcome.approvalsRequired} approval(s)`);
+  if (Array.isArray(outcome.filesChanged) && outcome.filesChanged.length) {
+    bits.push(`${outcome.filesChanged.length} file(s) changed`);
+  }
+  setChatStatus(bits.join(" · "));
+  if (outcome.snapshot) showUndo(view, outcome.snapshot);
+  if (Number(outcome.approvalsRequired || 0) > 0) showApproval(outcome);
+  else hideApproval();
+  $("#chat-log").scrollTop = $("#chat-log").scrollHeight;
+}
+
+async function pollJob(jobId, view) {
+  let failures = 0;
+  while (chatState.job === jobId) {
+    let job;
+    try {
+      job = await api(`/api/chat/jobs/${encodeURIComponent(jobId)}`);
+      failures = 0;
+    } catch (error) {
+      failures += 1;
+      if (failures >= 5) {
+        failTurn(view, `lost contact with job ${jobId}: ${error.message}`);
+        endJob();
+        return;
+      }
+      setChatStatus(`poll failed (${failures}/5): ${error.message}`);
+      await sleep(JOB_POLL_MS);
+      continue;
+    }
+    renderSteps(view.steps, normalizeJobSteps(job));
+    const status = String(job.status || "").toLowerCase();
+    if (status === "running" || status === "queued" || status === "pending" || !status) {
+      view.body.classList.add("muted");
+      view.body.textContent = chatState.cancelAt ? "cancelling…" : "running…";
+      if (chatState.cancelAt && Date.now() - chatState.cancelAt > 15000) {
+        view.body.classList.remove("muted");
+        view.body.textContent = "stopped (cancel acknowledged; the job did not report a final state)";
+        setChatStatus("stopped");
+        endJob();
+        return;
+      }
+      await sleep(JOB_POLL_MS);
+      continue;
+    }
+    if (status === "error" || status === "failed") {
+      if (chatState.cancelAt) {
+        view.body.classList.remove("muted");
+        view.body.textContent = "stopped";
+        setChatStatus("stopped");
+      } else {
+        failTurn(view, job.error || (job.outcome && job.outcome.reason) || "job failed");
+      }
+      endJob();
+      return;
+    }
+    if (status === "cancelled" || status === "canceled") {
+      view.body.classList.remove("muted");
+      view.body.textContent = "stopped";
+      setChatStatus("stopped");
+      endJob();
+      return;
+    }
+    finishDone(job, view);
+    endJob();
+    return;
+  }
+}
+
+async function startTurn(prompt, { addUser = true } = {}) {
+  if (chatState.job) {
+    setChatStatus("a turn is already running");
+    return;
+  }
+  chatState.lastPrompt = prompt;
+  hideApproval();
+  if (addUser) addMessage("user", prompt);
+  const view = addMessage("assistant", "starting…", []);
+  view.body.classList.add("muted");
+  setBusy(true);
+  $("#chat-stop").disabled = false;
+  setChatStatus("starting job…");
+  try {
+    const body = { prompt };
+    if (chatState.session) body.session = chatState.session;
+    const harness = $("#chat-harness").value;
+    if (harness) body.harness = harness;
+    const created = await api("/api/chat/jobs", { method: "POST", body: JSON.stringify(body) });
+    const jobId = created && (created.jobId || created.id);
+    if (!jobId) throw new Error("daemon did not return a job id");
+    chatState.job = jobId;
+    $("#chat-stop").disabled = false;
+    await pollJob(jobId, view);
+  } catch (error) {
+    failTurn(view, error.message);
+    endJob();
+  }
 }
 
 function setChatStatus(text) {
@@ -124,56 +473,94 @@ $("#chat-sim").addEventListener("click", () => {
 });
 
 $("#chat-new").addEventListener("click", () => {
-  chatState.session = null;
-  localStorage.removeItem("simHarn.session");
-  $("#chat-session").textContent = "new session";
-  $("#chat-log").innerHTML =
-    `<p class="muted">New session. The previous transcript stays on disk under .sim_harn/sessions.</p>`;
+  if (chatState.job) {
+    setChatStatus("wait for the running turn before starting a new session");
+    return;
+  }
+  setSession(null);
+  hideApproval();
+  clearTranscript("New session. The previous transcript stays on disk under .sim_harn/sessions.");
   setChatStatus("");
   $("#chat-prompt").focus();
 });
 
-$("#chat-form").addEventListener("submit", async (event) => {
+$("#chat-session-select").addEventListener("change", (event) => {
+  const id = event.target.value;
+  if (chatState.job) {
+    setChatStatus("wait for the running turn before switching sessions");
+    event.target.value = chatState.session || "";
+    return;
+  }
+  if (!id) {
+    setSession(null);
+    clearTranscript("New session. The previous transcript stays on disk under .sim_harn/sessions.");
+    hideApproval();
+    setChatStatus("");
+    return;
+  }
+  setSession(id);
+  hideApproval();
+  clearTranscript(`Resumed session ${id}. The transcript starts fresh in this view.`);
+  setChatStatus("");
+  $("#chat-prompt").focus();
+});
+
+$("#chat-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const prompt = $("#chat-prompt").value.trim();
   if (!prompt) return;
-  const button = event.target.querySelector("button");
-  const harness = $("#chat-harness").value || undefined;
-  addMessage("user", prompt);
   $("#chat-prompt").value = "";
-  button.disabled = true;
-  setChatStatus("running tools…");
+  startTurn(prompt);
+});
+
+$("#chat-stop").addEventListener("click", async () => {
+  const jobId = chatState.job;
+  if (!jobId) return;
+  $("#chat-stop").disabled = true;
+  setChatStatus("requesting cancel…");
   try {
-    const outcome = await api("/api/chat", {
-      method: "POST",
-      body: JSON.stringify({
-        prompt,
-        session: chatState.session || undefined,
-        harness,
-      }),
-    });
-    chatState.session = outcome.sessionId;
-    localStorage.setItem("simHarn.session", outcome.sessionId);
-    $("#chat-session").textContent = outcome.sessionId;
-    addMessage(
-      outcome.status === "completed" ? "assistant" : "system",
-      outcome.text || outcome.reason,
-      outcome.steps,
-    );
-    setChatStatus(
-      `${outcome.status} · ${outcome.turns} turn(s) · ${outcome.toolCalls} tool(s) · ${outcome.durationMs} ms` +
-        (outcome.blocked ? ` · ${outcome.blocked} blocked` : "") +
-        (outcome.approvalsRequired ? ` · ${outcome.approvalsRequired} approval(s)` : ""),
-    );
-    loadHarnesses();
-    loadRuns();
+    await api(`/api/chat/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", body: "{}" });
+    chatState.cancelAt = Date.now();
+    setChatStatus("cancel requested…");
   } catch (error) {
-    addMessage("system", error.message);
-    setChatStatus("failed");
-  } finally {
-    button.disabled = false;
-    $("#chat-prompt").focus();
+    setChatStatus(`cancel failed: ${error.message}`);
+    $("#chat-stop").disabled = false;
   }
+});
+
+$("#chat-approve").addEventListener("click", async () => {
+  const approval = chatState.approval;
+  if (!approval || !approval.sessionId) {
+    setChatStatus("approval needs a session id");
+    return;
+  }
+  const prefix = $("#chat-approval-prefix").value.trim();
+  const approve = $("#chat-approve");
+  const deny = $("#chat-deny");
+  approve.disabled = true;
+  deny.disabled = true;
+  setChatStatus("recording approval…");
+  try {
+    const result = await api(`/api/sessions/${encodeURIComponent(approval.sessionId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ prefix }),
+    });
+    const grants = result && Array.isArray(result.grants) ? result.grants.length : 0;
+    hideApproval();
+    setChatStatus(`approved${grants ? ` (${grants} grant(s))` : ""}; retrying the last prompt…`);
+    if (approval.prompt) await startTurn(approval.prompt, { addUser: false });
+    else setChatStatus("approval recorded; no prompt to retry");
+  } catch (error) {
+    setChatStatus(`approval failed: ${error.message}`);
+  } finally {
+    approve.disabled = false;
+    deny.disabled = false;
+  }
+});
+
+$("#chat-deny").addEventListener("click", () => {
+  hideApproval();
+  setChatStatus("approval denied");
 });
 
 /* tabs */
@@ -187,9 +574,20 @@ for (const button of document.querySelectorAll("#tabs button")) {
     if (button.dataset.tab === "sandbox") loadSandbox();
     if (button.dataset.tab === "provider") loadProvider();
     if (button.dataset.tab === "sim") loadSim();
-    if (button.dataset.tab === "chat") loadHarnesses();
+    if (button.dataset.tab === "chat") {
+      loadHarnesses();
+      loadSessions();
+    }
+    if (button.dataset.tab === "runs") {
+      loadRuns();
+      loadSessions();
+    }
   });
 }
+
+$("#runs-session-select").addEventListener("change", (event) => {
+  renderSessionSummary(event.target.value);
+});
 
 /* health + runs */
 async function loadHealth() {
@@ -492,6 +890,8 @@ $("#sim-form").addEventListener("submit", (event) => {
   loadSim();
 });
 
+renderSessionBadge();
 loadHealth();
 loadRuns();
 loadHarnesses();
+loadSessions();

@@ -100,3 +100,20 @@ fn text(outcome: &harness_protocol::ToolCallOutcome) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[test]
+fn a_provider_level_guard_blocks_a_direct_shell_call() {
+    let dir = workspace("guard");
+    let provider = BuiltinProvider::new(&dir)
+        .unwrap()
+        .with_guard(harness_guard::GuardRules::default());
+    let outcome = provider.dispatch("shell", &json!({"command": "rm -rf /"}));
+    assert!(outcome.is_error);
+    assert!(matches!(
+        outcome.refusal,
+        Some(harness_protocol::tool_server::Refusal::GuardDenied(_))
+    ));
+    let ok = provider.dispatch("list_dir", &json!({"path": "."}));
+    assert!(!ok.is_error);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -128,10 +128,13 @@ impl ProviderConfig {
         }
     }
 
-    /// Tokens kept free for the reply: `maxTokens`, capped at half the window
-    /// so a prompt always has room. Prompt budget = window - reserve.
-    pub fn reply_reserve(&self) -> u32 {
-        self.max_tokens.min(self.context_window / 2)
+    /// Fit a harness context ceiling to this model: the window is the smaller
+    /// of the two, and the reserve keeps `maxTokens` free for the reply, at
+    /// most half the window so a prompt always has room. Returns
+    /// `(window, reserve)`; the prompt budget is `window - reserve`.
+    pub fn fit_window(&self, ceiling: u32) -> (u32, u32) {
+        let window = ceiling.min(self.context_window);
+        (window, self.max_tokens.min(window / 2))
     }
 
     /// The serializable/UI-visible projection. Deliberately has no key field.
@@ -409,7 +412,9 @@ mod tests {
         assert_eq!(config.model, "deepseek-chat");
         assert_eq!(config.max_tokens, 8192);
         assert_eq!(config.context_window, 128_000);
-        assert_eq!(config.reply_reserve(), 8192);
+        assert_eq!(config.fit_window(u32::MAX), (128_000, 8192));
+        // A smaller harness ceiling wins, and the reply never takes over half.
+        assert_eq!(config.fit_window(8192), (8192, 4096));
     }
 
     #[test]
@@ -428,7 +433,10 @@ mod tests {
         custom.fill_context_window();
         assert_eq!(custom.context_window, FALLBACK_CONTEXT_WINDOW);
         custom.max_tokens = 1_000_000;
-        assert_eq!(custom.reply_reserve(), FALLBACK_CONTEXT_WINDOW / 2);
+        assert_eq!(
+            custom.fit_window(u32::MAX),
+            (FALLBACK_CONTEXT_WINDOW, FALLBACK_CONTEXT_WINDOW / 2)
+        );
     }
 
     #[test]

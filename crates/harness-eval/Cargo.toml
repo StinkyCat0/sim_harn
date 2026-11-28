@@ -9,5 +9,6 @@ harness-core = { path = "../harness-core" }
 harness-loop = { path = "../harness-loop" }
 harness-tools = { path = "../harness-tools" }
 harness-sandbox = { path = "../harness-sandbox" }
+harness-artifact = { path = "../harness-artifact" }
 serde.workspace = true
 serde_json.workspace = true

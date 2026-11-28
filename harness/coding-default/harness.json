@@ -198,15 +198,15 @@
       "kind": "context",
       "config": {
         "enabled": true,
-        "maxTokens": 8192
+        "maxTokens": 1048576
       }
     }
   ],
   "budget": {
     "maxTurns": 12,
     "maxToolCalls": 24,
-    "maxContextTokens": 8192,
-    "maxTotalTokens": 120000,
+    "maxContextTokens": 1048576,
+    "maxTotalTokens": 12582912,
     "maxSeconds": 120,
     "maxDepth": 2,
     "stallAfter": 3

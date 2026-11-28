@@ -150,8 +150,63 @@ pre.box { font-family: ui-monospace, "SF Mono", "JetBrains Mono", monospace; fon
   margin-bottom: 4px;
 }
 .body { white-space: pre-wrap; word-break: break-word; }
+.body.muted { color: var(--muted); font-style: italic; }
 .steps { margin-top: 8px; }
 .steps summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+
+.live-steps { margin-top: 8px; }
+.live-steps:empty { display: none; }
+.step-table { margin: 0; font-size: 12px; table-layout: fixed; width: 100%; }
+.step-table th, .step-table td { padding: 4px 6px; }
+.step-table th:nth-child(1), .step-table td:nth-child(1) { width: 118px; }
+.step-table th:nth-child(2), .step-table td:nth-child(2) { width: 48px; }
+.step-table th:nth-child(3), .step-table td:nth-child(3) { width: 30%; }
+.step-table td { white-space: pre-wrap; word-break: break-word; }
+.step-table code { font-size: 11px; }
+
+.msg-meta { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.msg-meta:empty { display: none; }
+.msg-meta-line { width: 100%; }
+.files-changed { width: 100%; display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
+.files-changed code {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  background: var(--bg);
+  font-size: 11px;
+}
+.undo-btn { padding: 4px 10px; font-size: 12px; }
+.undo-note:empty { display: none; }
+
+.hidden { display: none !important; }
+
+.chat-actions { display: flex; flex-direction: column; gap: 6px; }
+.chat-actions button { min-width: 78px; }
+
+.approval {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  border: 1px solid var(--accent);
+  border-left-width: 4px;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  background: var(--accent-soft);
+}
+.approval-copy { flex: 1 1 260px; min-width: 220px; }
+.approval-copy strong { font-size: 13px; }
+.approval-copy .small { margin-top: 2px; word-break: break-word; }
+.approval-prefix { flex: 0 1 260px; }
+.approval-prefix input { min-width: 160px; width: 100%; }
+.approval-actions { display: flex; gap: 6px; }
+.approval-actions button { padding: 6px 12px; }
+
+select.wide { width: 100%; }
+.runs-session { margin: 8px 0 14px; max-height: 220px; }
+.runs-session .session-text { margin: 6px 0 0; max-height: 140px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-word; }
+
 .chat-form { display: flex; gap: 8px; align-items: flex-end; margin-top: 10px; }
 .chat-form textarea {
   flex: 1;

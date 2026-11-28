@@ -1,15 +1,20 @@
 //! Local daemon: a read-mostly view over `.sim_harn/` plus provider settings.
 //! It owns no state that cannot be reconstructed from files the CLI writes.
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use harness_loop::StepRecord;
 use harness_provider::{load, presets, resolve, save, ProviderConfig, ProviderKind, ProviderView};
 use harness_sandbox::{Config as SandboxConfig, Sandbox};
 use harness_schema::{EvalReport, RunManifest};
@@ -18,16 +23,65 @@ use serde_json::{json, Value};
 
 pub mod chat;
 
-pub use chat::{chat_once, ChatError, ChatOutcome};
+pub use chat::{
+    approve_session, chat_once, chat_once_with, list_sessions, undo_session, ChatError,
+    ChatOptions, ChatOutcome, SessionSummary,
+};
+
+static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobStatus {
+    Running,
+    Done,
+    Error,
+}
+
+impl JobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Running => "running",
+            JobStatus::Done => "done",
+            JobStatus::Error => "error",
+        }
+    }
+}
+
+struct Job {
+    status: JobStatus,
+    steps: Vec<StepRecord>,
+    outcome: Option<ChatOutcome>,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
 
 #[derive(Clone)]
 struct AppState {
     root: Arc<PathBuf>,
+    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    token: Arc<String>,
+}
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 24];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos:032x}{:08x}", std::process::id())
 }
 
 pub fn router(root: PathBuf) -> Router {
     let state = AppState {
         root: Arc::new(root),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        token: Arc::new(new_token()),
     };
     Router::new()
         .route("/", get(index))
@@ -35,11 +89,18 @@ pub fn router(root: PathBuf) -> Router {
         .route("/style.css", get(style_css))
         .route("/icon.svg", get(icon))
         .route("/api/health", get(health))
+        .route("/api/token", get(api_token))
         .route("/api/provider", get(provider_get).post(provider_set))
         .route("/api/provider/test", post(provider_test))
         .route("/api/tools", get(tools))
         .route("/api/harnesses", get(harnesses))
         .route("/api/chat", post(chat_turn))
+        .route("/api/chat/jobs", post(chat_job_start))
+        .route("/api/chat/jobs/{id}", get(chat_job_get))
+        .route("/api/chat/jobs/{id}/cancel", post(chat_job_cancel))
+        .route("/api/sessions", get(sessions))
+        .route("/api/sessions/{id}/approve", post(session_approve))
+        .route("/api/sessions/{id}/undo", post(session_undo))
         .route("/api/runs", get(runs))
         .route("/api/runs/{id}", get(run))
         .route("/api/runs/{id}/trace", get(run_trace))
@@ -48,33 +109,70 @@ pub fn router(root: PathBuf) -> Router {
         .route("/api/sim/{run}", get(sim))
         .route("/api/sandbox", get(sandbox))
         .route("/api/sandbox/exec", post(sandbox_exec))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_post_token,
+        ))
         .with_state(state)
+}
+
+async fn api_token(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "token": *state.token }))
+}
+
+async fn require_post_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request.method() == Method::POST && request.uri().path().starts_with("/api/") {
+        let supplied = request
+            .headers()
+            .get("x-sim-harn-token")
+            .and_then(|value| value.to_str().ok());
+        if supplied != Some(state.token.as_str()) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 async fn index() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../ui/index.html"),
     )
 }
 
 async fn app_js() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../ui/app.js"),
     )
 }
 
 async fn style_css() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../ui/style.css"),
     )
 }
 
 async fn icon() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "image/svg+xml")],
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../ui/icon.svg"),
     )
 }
@@ -233,6 +331,180 @@ async fn chat_turn(
         }
         Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
     }
+}
+
+fn chat_error_response(error: ChatError) -> (StatusCode, String) {
+    match error {
+        ChatError::NoProvider | ChatError::BadRequest(_) => {
+            (StatusCode::BAD_REQUEST, error.to_string())
+        }
+        ChatError::Io(_) | ChatError::Internal(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    }
+}
+
+fn next_job_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let counter = JOB_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff;
+    format!("job-{millis:013}-{counter:06x}")
+}
+
+/// Start the turn in a blocking worker so the HTTP request returns at once.
+/// Steps stream into the job record; status is `running` until the worker
+/// finishes or panics.
+async fn chat_job_start(
+    State(state): State<AppState>,
+    Json(request): Json<ChatRequest>,
+) -> Json<Value> {
+    let job_id = next_job_id();
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut jobs = state.jobs.lock().expect("job lock");
+        jobs.insert(
+            job_id.clone(),
+            Job {
+                status: JobStatus::Running,
+                steps: Vec::new(),
+                outcome: None,
+                error: None,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+    }
+
+    let root = (*state.root).clone();
+    let jobs = Arc::clone(&state.jobs);
+    let steps_jobs = Arc::clone(&jobs);
+    let steps_id = job_id.clone();
+    let final_id = job_id.clone();
+    let model = request.policy.as_deref() != Some("scripted");
+    let prompt = request.prompt;
+    let session = request.session;
+    let harness = request.harness;
+    let options = ChatOptions {
+        model,
+        approved: Vec::new(),
+        cancel: Some(cancel),
+        on_step: Some(Arc::new(move |step: &StepRecord| {
+            if let Ok(mut jobs) = steps_jobs.lock() {
+                if let Some(job) = jobs.get_mut(&steps_id) {
+                    job.steps.push(step.clone());
+                }
+            }
+        })),
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            chat_once_with(
+                &root,
+                &prompt,
+                session.as_deref(),
+                harness.as_deref(),
+                options,
+            )
+        }));
+        let mut jobs = jobs.lock().expect("job lock");
+        let Some(job) = jobs.get_mut(&final_id) else {
+            return;
+        };
+        match result {
+            Ok(Ok(outcome)) => {
+                job.status = JobStatus::Done;
+                job.outcome = Some(outcome);
+            }
+            Ok(Err(error)) => {
+                job.status = JobStatus::Error;
+                job.error = Some(error.to_string());
+            }
+            Err(_) => {
+                job.status = JobStatus::Error;
+                job.error = Some("chat worker panicked".to_string());
+            }
+        }
+    });
+
+    Json(json!({ "jobId": job_id }))
+}
+
+async fn chat_job_get(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let jobs = state.jobs.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "job lock poisoned".to_string(),
+        )
+    })?;
+    let job = jobs
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, format!("job {id}")))?;
+    Ok(Json(json!({
+        "jobId": id,
+        "status": job.status.as_str(),
+        "steps": job.steps,
+        "outcome": job.outcome,
+        "error": job.error,
+    })))
+}
+
+async fn chat_job_cancel(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let jobs = state.jobs.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "job lock poisoned".to_string(),
+        )
+    })?;
+    let job = jobs
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, format!("job {id}")))?;
+    job.cancel.store(true, Ordering::SeqCst);
+    Ok(Json(json!({ "cancelled": true })))
+}
+
+async fn sessions(State(state): State<AppState>) -> Json<Vec<SessionSummary>> {
+    Json(list_sessions(&state.root))
+}
+
+#[derive(Deserialize)]
+struct ApproveRequest {
+    prefix: String,
+}
+
+async fn session_approve(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<ApproveRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = (*state.root).clone();
+    let session = id.clone();
+    let grants =
+        tokio::task::spawn_blocking(move || approve_session(&root, &session, &request.prefix))
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .map_err(chat_error_response)?;
+    Ok(Json(json!({ "sessionId": id, "grants": grants })))
+}
+
+async fn session_undo(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = (*state.root).clone();
+    let session = id.clone();
+    let restored = tokio::task::spawn_blocking(move || undo_session(&root, &session))
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(chat_error_response)?;
+    Ok(Json(json!({ "sessionId": id, "restored": restored })))
 }
 
 async fn runs(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
@@ -530,6 +802,62 @@ mod tests {
             std::env::temp_dir().join(format!("daemon-chat-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn chat_job_records_steps_and_outcome() {
+        let root = temp_root("job");
+        chat::seed_harness(&root).unwrap();
+        let state = AppState {
+            root: Arc::new(root.clone()),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            token: Arc::new("test-token".into()),
+        };
+        let Json(started) = chat_job_start(
+            State(state.clone()),
+            Json(ChatRequest {
+                prompt: "survey the workspace".into(),
+                session: None,
+                harness: None,
+                policy: Some("scripted".into()),
+            }),
+        )
+        .await;
+        let job_id = started["jobId"].as_str().unwrap().to_string();
+        assert!(job_id.starts_with("job-"));
+
+        let mut last = String::new();
+        for _ in 0..500 {
+            let Json(view) = chat_job_get(State(state.clone()), AxumPath(job_id.clone()))
+                .await
+                .unwrap();
+            last = view["status"].as_str().unwrap().to_string();
+            if last != "running" {
+                assert_eq!(last, "done", "{view}");
+                assert!(!view["steps"].as_array().unwrap().is_empty(), "{view}");
+                assert_eq!(view["outcome"]["status"], "completed", "{view}");
+                assert!(view["outcome"]["snapshot"].is_string(), "{view}");
+                assert!(view["error"].is_null());
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("job did not finish, last status {last}");
+    }
+
+    #[tokio::test]
+    async fn unknown_job_cancel_is_not_found() {
+        let root = temp_root("job-missing");
+        let state = AppState {
+            root: Arc::new(root),
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            token: Arc::new("test-token".into()),
+        };
+        let error = chat_job_cancel(State(state), AxumPath("job-missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::NOT_FOUND);
     }
 
     #[test]

@@ -57,6 +57,26 @@ pub fn redact(text: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Replace every match of each caller-supplied regex with `[redacted]`.
+/// Invalid patterns are skipped rather than failing the run; the returned
+/// count is the number of individual replacements.
+pub fn redact_patterns(text: &str, patterns: &[String]) -> (String, usize) {
+    let mut out = text.to_string();
+    let mut count = 0;
+    for source in patterns {
+        let Ok(pattern) = Regex::new(source) else {
+            continue;
+        };
+        let hits = pattern.find_iter(&out).count();
+        if hits == 0 {
+            continue;
+        }
+        out = pattern.replace_all(&out, "[redacted]").into_owned();
+        count += hits;
+    }
+    (out, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +101,21 @@ mod tests {
         let (clean, count) = redact(text);
         assert_eq!(count, 0);
         assert_eq!(clean, text);
+    }
+
+    #[test]
+    fn redacts_custom_patterns_and_counts_each_match() {
+        let text = "value secret-123 then secret-456";
+        let (clean, count) = redact_patterns(text, &["secret-[0-9]+".into()]);
+        assert_eq!(count, 2);
+        assert_eq!(clean, "value [redacted] then [redacted]");
+    }
+
+    #[test]
+    fn invalid_custom_patterns_are_skipped() {
+        let text = "keep this";
+        let (clean, count) = redact_patterns(text, &["(".into(), "this".into()]);
+        assert_eq!(count, 1);
+        assert_eq!(clean, "keep [redacted]");
     }
 }
