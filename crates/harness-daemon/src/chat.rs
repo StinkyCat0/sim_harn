@@ -248,6 +248,8 @@ pub fn chat_once_with(
     ctx.benchmark = "local_coding_v1".into();
     ctx.verifiers = Vec::new();
     ctx.redact_patterns = profile.redaction_patterns.clone();
+    ctx.trace
+        .set_redaction_patterns(profile.redaction_patterns.clone());
     ctx.guard.approved = merged_grants(&chat_session.grants, &options.approved);
     ctx.guard.soft_guard = profile.soft_guard;
     ctx.cancel = options.cancel;

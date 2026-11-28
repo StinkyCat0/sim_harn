@@ -192,6 +192,8 @@ pub fn run_case_with_harness(
                 Vec::new()
             };
             ctx.redact_patterns = profile.redaction_patterns.clone();
+            ctx.trace
+                .set_redaction_patterns(profile.redaction_patterns.clone());
             ctx.guard.soft_guard = profile.soft_guard;
         }
         None => {
