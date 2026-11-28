@@ -1,0 +1,220 @@
+//! SIM round tests with a fixed evaluator: ordering, merge, alias, carry-over.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use harness_schema::{
+    BundleId, CaseId, FileEdit, HarnessDigest, PolicyRef, ProblemId, RunId,
+};
+
+use crate::continue_run::continue_run;
+use crate::proposer::{Candidate, Feedback};
+use crate::round::{
+    now_ms, run_round, Evaluator, RoundConfig, RoundEval, RoundError,
+};
+use crate::scripted_proposer::ScriptedProposer;
+use crate::selector::RuleSelector;
+
+struct FixedEvaluator {
+    observed: Arc<AtomicI64>,
+    passed: Vec<CaseId>,
+}
+
+impl Evaluator for FixedEvaluator {
+    fn evaluate(&self, _harness: &Path, _config: &RoundConfig) -> Result<RoundEval, RoundError> {
+        let created_at = now_ms();
+        self.observed.store(created_at, Ordering::Relaxed);
+        Ok(RoundEval {
+            score: 100.0,
+            passed: self.passed.len() as u32,
+            total: self.passed.len() as u32,
+            report_path: PathBuf::from("/tmp/fake-eval-report.json"),
+            created_at,
+            passed_cases: self.passed.clone(),
+            failed_cases: Vec::new(),
+        })
+    }
+}
+
+fn temp_project(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "sim-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn candidate(name: &str, id: Option<&str>) -> Candidate {
+    Candidate {
+        cited_problem_id: ProblemId::parse("P1").unwrap(),
+        new_problem_id: id.map(|id| ProblemId::parse(id).unwrap()),
+        new_problem_name: name.into(),
+        rationale: "tighten the completion gate".into(),
+        diffs: vec![FileEdit {
+            path: "prompts/system.md".into(),
+            op: harness_schema::EditOp::Update,
+            content: Some(format!("system prompt for {name}\n")),
+        }],
+        predicted_fixes: vec![CaseId::parse("edit_and_verify").unwrap()],
+        expected_score_delta: 1.0,
+    }
+}
+
+fn config(project: &Path, sim_path: PathBuf, round: u32) -> RoundConfig {
+    RoundConfig {
+        project_root: project.to_path_buf(),
+        run_id: RunId::parse("run-1700000000000-a1b2c3").unwrap(),
+        round,
+        base_harness: project.join("harness/coding-default"),
+        sim_path,
+        domain: "coding_source".into(),
+        benchmark: "local_coding_v1".into(),
+        policy: PolicyRef {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+        },
+        feedback: Feedback {
+            failing: Vec::new(),
+            passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+            score: 100.0,
+            notes: String::new(),
+        },
+        baseline_score: 100.0,
+        history: Vec::new(),
+        k: 1,
+    }
+}
+
+#[test]
+fn round_writes_manifest_before_eval_and_appends_only_the_choice() {
+    let project = temp_project("round");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+    let observed = Arc::new(AtomicI64::new(0));
+    let evaluator = FixedEvaluator {
+        observed: Arc::clone(&observed),
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, Some(0));
+    assert!(outcome.sim_changed);
+    assert_eq!(outcome.attempt.as_ref().unwrap().as_str(), "P1:a1");
+
+    let manifest_path = cfg
+        .project_root
+        .join(".sim_harn/runs/run-1700000000000-a1b2c3/rounds/1/candidates/0/edit-manifest.json");
+    let manifest = crate::edit_manifest_io::read(&manifest_path).unwrap();
+    assert!(manifest.created_at <= observed.load(Ordering::Relaxed));
+
+    let sim = crate::record_io::load(&sim_path).unwrap();
+    assert_eq!(sim.problems.len(), 1);
+    assert_eq!(sim.problems[0].id.as_str(), "P1");
+    assert_eq!(sim.problems[0].attempts.len(), 1);
+    assert_eq!(
+        sim.problems[0].attempts[0].fixed[0].as_str(),
+        "edit_and_verify"
+    );
+
+    // A whitespace variant merges into P1 without an alias.
+    let cfg2 = config(&project, sim_path.clone(), 2);
+    let proposer2 = ScriptedProposer::new(vec![candidate("  premature completion ", None)]);
+    let outcome2 = run_round(&cfg2, &proposer2, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome2.selected, Some(0));
+    let sim = crate::record_io::load(&sim_path).unwrap();
+    assert_eq!(sim.problems.len(), 1);
+    assert_eq!(sim.problems[0].attempts.len(), 2);
+    assert!(sim.aliases.is_empty());
+
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn an_explicit_id_matching_an_existing_name_becomes_an_alias() {
+    let project = temp_project("alias");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let observed = Arc::new(AtomicI64::new(0));
+    let evaluator = FixedEvaluator {
+        observed,
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+
+    let cfg1 = config(&project, sim_path.clone(), 1);
+    run_round(
+        &cfg1,
+        &ScriptedProposer::new(vec![candidate("premature completion", None)]),
+        &RuleSelector,
+        &evaluator,
+    )
+    .unwrap();
+
+    let cfg2 = config(&project, sim_path.clone(), 2);
+    let outcome = run_round(
+        &cfg2,
+        &ScriptedProposer::new(vec![candidate("premature completion", Some("P7"))]),
+        &RuleSelector,
+        &evaluator,
+    )
+    .unwrap();
+    assert_eq!(outcome.attempt.as_ref().unwrap().as_str(), "P1:a2");
+    let sim = crate::record_io::load(&sim_path).unwrap();
+    assert_eq!(sim.problems.len(), 1, "P7 must not exist as a problem");
+    assert_eq!(
+        sim.aliases
+            .get(&ProblemId::parse("P7").unwrap())
+            .unwrap()
+            .as_str(),
+        "P1"
+    );
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn continuation_preserves_attempts_and_records_the_handoff() {
+    let project = temp_project("continue");
+    let sim_path = project.join(".sim_harn/sim/source.json");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let observed = Arc::new(AtomicI64::new(0));
+    let evaluator = FixedEvaluator {
+        observed,
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let cfg = config(&project, sim_path.clone(), 1);
+    run_round(
+        &cfg,
+        &ScriptedProposer::new(vec![candidate("premature completion", None)]),
+        &RuleSelector,
+        &evaluator,
+    )
+    .unwrap();
+
+    let source_run = RunId::parse("run-1700000000000-a1b2c3").unwrap();
+    let target_run = RunId::parse("run-1700000001000-d4e5f6").unwrap();
+    let continued = continue_run(
+        &sim_path,
+        &source_run,
+        "coding_source",
+        &target_run,
+        "coding_target",
+    )
+    .unwrap();
+
+    assert_eq!(continued.problems[0].attempts.len(), 1);
+    let carried = continued.carried_from.as_ref().unwrap();
+    assert_eq!(carried.arm, source_run);
+    assert_eq!(carried.into, target_run);
+    assert_eq!(carried.domain, "coding_source");
+    let _ = HarnessDigest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+}

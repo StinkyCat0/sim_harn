@@ -247,6 +247,7 @@ name = "harness-artifact"
 version = "0.1.0"
 dependencies = [
  "harness-schema",
+ "harness-tools",
  "serde",
  "serde_json",
  "sha2",
