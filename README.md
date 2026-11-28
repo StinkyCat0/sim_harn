@@ -103,7 +103,9 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
 | `sim_harn sim continue --from <runId> --harness <path> --domain <domain>` | copies the ledger, sets `carriedFrom`, writes the target manifest and SIM file, prints the new run id |
-| `sim_harn provider show\|test\|set` | reports/validates the configured provider; never prints a key |
+| `sim_harn provider show\|test\|set` | reports/validates the configured provider and subscription logins; never prints a key or token |
+| `sim_harn login anthropic\|openai [--device]` | attaches a Claude Pro/Max or ChatGPT Plus/Pro subscription (OAuth) instead of an API key |
+| `sim_harn logout anthropic\|openai` | forgets that subscription's tokens |
 | `sim_harn tool-serve --provider builtin\|echo` | serves HMP on stdin/stdout; stdout is protocol only |
 | `sim_harn serve` | daemon on `SIM_HARN_PORT`, default 7411 |
 | `sim_harn desktop` | ephemeral port + browser window, own profile where Chromium-family |
@@ -137,8 +139,36 @@ on disk is preserved when you change the model or preset. `provider test` uses
 the resolved provider (local endpoints may omit a key) and is never part of
 `xtask all`.
 
-Presets: openai, anthropic, gemini, openrouter, groq, deepseek, mistral, xai,
-together, ollama (local, key optional). Every preset is editable.
+Presets: openai, chatgpt-subscription, anthropic, claude-subscription, gemini,
+openrouter, groq, deepseek, mistral, xai, together, ollama (local, key
+optional). Every preset is editable.
+
+### Subscriptions: Claude Pro/Max, ChatGPT Plus/Pro
+
+A subscription replaces the API key with an OAuth login:
+
+```bash
+sim_harn login anthropic     # Claude Pro/Max: open the URL, paste the code shown
+sim_harn login openai        # ChatGPT Plus/Pro: browser login via localhost:1455
+sim_harn login openai --device   # no local browser: enter a code on any device
+sim_harn provider test
+```
+
+Tokens go to `$XDG_CONFIG_HOME/sim_harn/auth.json` (mode `0600`), are refreshed
+automatically within five minutes of expiry, and are never printed or returned
+to the GUI. After a login, `provider.json` switches to the
+`claude-subscription` or `chatgpt-subscription` preset unless it holds an API
+key; then `sim_harn provider set --preset <id>` switches explicitly.
+
+- `claude-subscription` calls the Anthropic Messages API with the bearer token,
+  the `oauth-2025-04-20` beta, and Claude Code's identity line as the system
+  prompt, which subscription tokens require.
+- `chatgpt-subscription` calls `chatgpt.com/backend-api/codex/responses`, the
+  streamed Responses endpoint the Codex CLI uses; `maxTokens` does not apply.
+
+Both reuse the public OAuth clients of Claude Code and the Codex CLI. Using a
+consumer subscription outside its own client may conflict with the provider's
+terms; that choice is yours.
 
 ## Chat: individual coding work
 

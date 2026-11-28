@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::provider_config::ProviderKind;
+use crate::provider_config::{AuthMode, ProviderKind};
 
 /// One named provider endpoint. The table is data, not magic: adding a
 /// provider means adding a row, never a new branch in the wires.
@@ -16,6 +16,8 @@ pub struct Preset {
     pub base_url: &'static str,
     pub model: &'static str,
     pub needs_key: bool,
+    /// `Subscription` presets authenticate with `sim_harn login`, not a key.
+    pub auth: AuthMode,
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -26,6 +28,16 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.openai.com/v1",
         model: "gpt-4o-mini",
         needs_key: true,
+        auth: AuthMode::ApiKey,
+    },
+    Preset {
+        id: "chatgpt-subscription",
+        label: "ChatGPT Plus/Pro (subscription)",
+        kind: ProviderKind::OpenAiCodex,
+        base_url: "https://chatgpt.com/backend-api",
+        model: "gpt-5.2-codex",
+        needs_key: false,
+        auth: AuthMode::Subscription,
     },
     Preset {
         id: "anthropic",
@@ -34,6 +46,16 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.anthropic.com",
         model: "claude-sonnet-4-5",
         needs_key: true,
+        auth: AuthMode::ApiKey,
+    },
+    Preset {
+        id: "claude-subscription",
+        label: "Claude Pro/Max (subscription)",
+        kind: ProviderKind::Anthropic,
+        base_url: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        needs_key: false,
+        auth: AuthMode::Subscription,
     },
     Preset {
         id: "gemini",
@@ -42,6 +64,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://generativelanguage.googleapis.com",
         model: "gemini-2.0-flash",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "openrouter",
@@ -50,6 +73,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://openrouter.ai/api/v1",
         model: "deepseek/deepseek-chat",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "groq",
@@ -58,6 +82,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.groq.com/openai/v1",
         model: "llama-3.3-70b-versatile",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "deepseek",
@@ -66,6 +91,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.deepseek.com/v1",
         model: "deepseek-chat",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "mistral",
@@ -74,6 +100,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.mistral.ai/v1",
         model: "mistral-large-latest",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "xai",
@@ -82,6 +109,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.x.ai/v1",
         model: "grok-2-latest",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "together",
@@ -90,6 +118,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "https://api.together.xyz/v1",
         model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
         needs_key: true,
+        auth: AuthMode::ApiKey,
     },
     Preset {
         id: "ollama",
@@ -98,6 +127,7 @@ pub const PRESETS: &[Preset] = &[
         base_url: "http://127.0.0.1:11434/v1",
         model: "llama3.2",
         needs_key: false,
+        auth: AuthMode::ApiKey,
     },
 ];
 
@@ -111,13 +141,17 @@ pub fn preset(id: &str) -> Option<&'static Preset> {
 
 /// The environment variable a preset normally reads its key from. Used only
 /// when the operator selected the preset through `SIM_HARN_PROVIDER`; the
-/// environment key is a fallback, never a log line.
+/// environment key is a fallback, never a log line. Subscription presets have
+/// none: their tokens come from `sim_harn login`.
 pub fn env_key_for(preset: &Preset) -> Option<&'static str> {
+    if preset.auth == AuthMode::Subscription {
+        return None;
+    }
     match preset.id {
         "deepseek" => Some("DEEPSEEK_API_KEY"),
         "anthropic" => Some("ANTHROPIC_API_KEY"),
         _ => match preset.kind {
-            ProviderKind::OpenAi => Some("OPENAI_API_KEY"),
+            ProviderKind::OpenAi | ProviderKind::OpenAiCodex => Some("OPENAI_API_KEY"),
             ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
             ProviderKind::Gemini => Some("GEMINI_API_KEY"),
         },
@@ -135,7 +169,9 @@ mod tests {
             ids,
             [
                 "openai",
+                "chatgpt-subscription",
                 "anthropic",
+                "claude-subscription",
                 "gemini",
                 "openrouter",
                 "groq",
@@ -153,6 +189,13 @@ mod tests {
         assert!(deepseek.needs_key);
         let ollama = preset("ollama").expect("ollama preset");
         assert!(!ollama.needs_key);
+        let claude = preset("claude-subscription").expect("claude subscription preset");
+        assert_eq!(claude.kind, ProviderKind::Anthropic);
+        assert_eq!(claude.auth, AuthMode::Subscription);
+        assert!(!claude.needs_key);
+        let chatgpt = preset("chatgpt-subscription").expect("chatgpt subscription preset");
+        assert_eq!(chatgpt.kind, ProviderKind::OpenAiCodex);
+        assert_eq!(chatgpt.base_url, "https://chatgpt.com/backend-api");
     }
 
     #[test]
@@ -169,5 +212,7 @@ mod tests {
             env_key_for(preset("openrouter").unwrap()),
             Some("OPENAI_API_KEY")
         );
+        assert_eq!(env_key_for(preset("claude-subscription").unwrap()), None);
+        assert_eq!(env_key_for(preset("chatgpt-subscription").unwrap()), None);
     }
 }

@@ -1,10 +1,16 @@
 //! Anthropic Messages wire: content blocks out, `tool_use` blocks back.
+//!
+//! A Claude Pro/Max token is accepted only for requests that identify as
+//! Claude Code, so subscription requests open the system prompt with that
+//! identity line (and carry the matching headers, see `crate::headers`).
 
 use harness_schema::ToolDescriptor;
 use serde_json::{json, Value};
 
 use crate::model_reply::{tokens, ModelReply};
-use crate::provider_config::ProviderConfig;
+use crate::provider_config::{AuthMode, ProviderConfig};
+
+pub const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 pub fn tool(descriptor: &ToolDescriptor) -> Value {
     json!({
@@ -15,12 +21,16 @@ pub fn tool(descriptor: &ToolDescriptor) -> Value {
 }
 
 pub fn request_body(config: &ProviderConfig, prompt: &str, tools: &[ToolDescriptor]) -> Value {
-    json!({
+    let mut body = json!({
         "model": config.model,
         "max_tokens": config.max_tokens,
         "messages": [{ "role": "user", "content": prompt }],
         "tools": tools.iter().map(tool).collect::<Vec<_>>(),
-    })
+    });
+    if config.auth == AuthMode::Subscription {
+        body["system"] = json!([{ "type": "text", "text": CLAUDE_CODE_IDENTITY }]);
+    }
+    body
 }
 
 pub fn parse_reply(body: &Value) -> Result<ModelReply, String> {
@@ -79,6 +89,12 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "shell");
         assert!(body["tools"][0].get("input_schema").is_some());
         assert!(body["tools"][0].get("parameters").is_none());
+        assert!(body.get("system").is_none());
+
+        let subscription = ProviderConfig::from_preset("claude-subscription").unwrap();
+        let body = request_body(&subscription, "do it", &[]);
+        assert_eq!(body["system"][0]["text"], CLAUDE_CODE_IDENTITY);
+        assert_eq!(body["messages"][0]["content"], "do it");
     }
 
     #[test]
