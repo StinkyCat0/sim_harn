@@ -85,3 +85,24 @@ fn redact_value(value: &mut Value, patterns: &[String]) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redaction_walks_nested_trace_values() {
+        let mut value = json!({
+            "text": "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH",
+            "nested": [{"detail": "custom-secret"}]
+        });
+        redact_value(&mut value, &["custom-[a-z]+".into()]);
+        let text = value.to_string();
+        assert!(
+            !text.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"),
+            "{text}"
+        );
+        assert!(!text.contains("custom-secret"), "{text}");
+    }
+}
