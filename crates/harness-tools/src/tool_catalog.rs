@@ -128,6 +128,42 @@ pub fn catalog() -> Vec<ToolDescriptor> {
             10000,
         ),
         descriptor(
+            "glob",
+            "Glob",
+            "Match workspace paths with a glob.\n\nWhen: locate files by name or extension without a shell. `*` stays in one path segment, `**` crosses directories, `?` matches one character.\nReturns: matching paths, one per line."
+                .into(),
+            input_schema(
+                &["pattern"],
+                json!({
+                    "pattern": { "type": "string", "pattern": "\\S" },
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 2000 }
+                }),
+            ),
+            SideEffect::Read,
+            SandboxClass::Optional,
+            ApprovalClass::Never,
+            10000,
+        ),
+        descriptor(
+            "grep",
+            "Grep",
+            "Regex search across workspace text files.\n\nWhen: find definitions, call sites, and error strings. Same engine as search; use whichever name your prompt expects. Skips .git, target, and node_modules.\nReturns: path:line: text for each match, and the match count."
+                .into(),
+            input_schema(
+                &["pattern"],
+                json!({
+                    "pattern": { "type": "string", "pattern": "\\S" },
+                    "path": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }),
+            ),
+            SideEffect::Read,
+            SandboxClass::Optional,
+            ApprovalClass::Never,
+            10000,
+        ),
+        descriptor(
             "shell",
             "Shell",
             "Run a shell command in the workspace.\n\nWhen: for builds, tests, and git. Prefer read_file, edit_file, and search for file work. Output is capped; a non-zero exit is reported, not treated as a tool failure.\nReturns: exit code, stdout, stderr, and wall time."
@@ -161,7 +197,7 @@ mod tests {
     fn every_descriptor_is_schema_valid_and_documented() {
         let schema = schema_document::document("harness/tool-descriptor.schema.json").unwrap();
         let tools = catalog();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 8);
         for tool in tools {
             let encoded = serde_json::to_value(&tool).unwrap();
             validate(&schema, &encoded)

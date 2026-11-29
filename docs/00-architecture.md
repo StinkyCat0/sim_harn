@@ -81,10 +81,11 @@ command line, rlimits, wall-clock kills, workspace snapshots, and the sandboxed
 tool-server launcher. It must never decide whether a tool may run; that is the
 guard's call, and it must report honestly when isolation is unavailable.
 
-**`harness-tools`** owns the built-in catalog, JSON-Schema argument validation,
-the fs/edit/search/shell handlers, and the `ToolProvider` implementation that
-makes built-ins and external HMP servers interchangeable. It must never bypass
-the guard or the sandbox: the dispatcher is the only entry point.
+**`harness-tools`** owns the built-in catalog (including glob/grep), JSON-Schema
+argument validation, the fs/edit/search/shell handlers, and the `ToolProvider`
+implementation that makes built-ins and external HMP servers interchangeable.
+It must never bypass the guard or the sandbox: the dispatcher is the only entry
+point.
 
 **`harness-guard`** owns the side-effect policy, the append-only approval
 ledger, the verdict type, and credential redaction. It must never execute a
@@ -115,10 +116,10 @@ accounting, the proposer and selector seams, round ordering
 candidate before its edit manifest exists on disk.
 
 **`harness-daemon`** owns the local HTTP API, the embedded inspector UI, chat
-jobs (start/poll/cancel), the per-process POST token, session grants and undo
-snapshots, and the browser fallback. It must never hold harness state that
-cannot be reconstructed from `.sim_harn/`; it is a view over the files the CLI
-writes.
+jobs (start/poll/cancel/persisted recovery), the per-process POST token,
+cross-process session/daemon locks, session grants and undo snapshots, and the
+browser fallback. It must never hold harness state that cannot be reconstructed
+from `.sim_harn/`; it is a view over the files the CLI writes.
 
 **`harness-desktop`** owns the native GTK3 window: four tabs over the same
 crates, worker threads for blocking turns, and cancellation through

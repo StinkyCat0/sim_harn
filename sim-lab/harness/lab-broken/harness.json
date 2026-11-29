@@ -161,6 +161,68 @@
       "version": "1.0.0"
     },
     {
+      "name": "glob",
+      "title": "Glob",
+      "description": "Match workspace paths with a glob.\n\nWhen: locate files by name or extension without a shell. `*` stays in one path segment, `**` crosses directories, `?` matches one character.\nReturns: matching paths, one per line.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_results": {
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 10000,
+      "version": "1.0.0"
+    },
+    {
+      "name": "grep",
+      "title": "Grep",
+      "description": "Regex search across workspace text files.\n\nWhen: find definitions, call sites, and error strings. Same engine as search; use whichever name your prompt expects. Skips .git, target, and node_modules.\nReturns: path:line: text for each match, and the match count.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_results": {
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "sideEffects": "read",
+      "sandbox": "optional",
+      "approval": "never",
+      "timeoutMs": 10000,
+      "version": "1.0.0"
+    },
+    {
       "name": "shell",
       "title": "Shell",
       "description": "Run a shell command in the workspace.\n\nWhen: for builds, tests, and git. Prefer read_file, edit_file, and search for file work. Output is capped; a non-zero exit is reported, not treated as a tool failure.\nReturns: exit code, stdout, stderr, and wall time.",

@@ -160,7 +160,14 @@ pub struct BuiltinProvider {
 fn has_handler(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "write_file" | "edit_file" | "list_dir" | "search" | "shell"
+        "read_file"
+            | "write_file"
+            | "edit_file"
+            | "list_dir"
+            | "search"
+            | "glob"
+            | "grep"
+            | "shell"
     )
 }
 
@@ -336,6 +343,14 @@ impl BuiltinProvider {
                 Ok(text) => success(text, None, false, started),
                 Err(error) => failure(error, started),
             },
+            "grep" => match crate::search::search(&self.workspace, &args) {
+                Ok(text) => success(text, None, false, started),
+                Err(error) => failure(error, started),
+            },
+            "glob" => match crate::glob::glob(&self.workspace, &args) {
+                Ok(text) => success(text, None, false, started),
+                Err(error) => failure(error, started),
+            },
             "shell" => {
                 if !self.allow_shell {
                     return failure(
@@ -423,10 +438,10 @@ mod tests {
     }
 
     #[test]
-    fn default_provider_lists_six_tools() {
+    fn default_provider_lists_eight_tools() {
         let root = temp_workspace("default");
         let provider = BuiltinProvider::new(&root).unwrap();
-        assert_eq!(provider.descriptors().len(), 6);
+        assert_eq!(provider.descriptors().len(), 8);
         let names = provider
             .list_tools()
             .into_iter()
@@ -440,6 +455,8 @@ mod tests {
                 "edit_file",
                 "list_dir",
                 "search",
+                "glob",
+                "grep",
                 "shell"
             ]
         );

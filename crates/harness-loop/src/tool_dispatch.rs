@@ -63,5 +63,6 @@ fn refusal_text(refusal: Refusal) -> String {
         Refusal::GuardDenied(detail) => format!("guard denied: {detail}"),
         Refusal::ApprovalRequired(detail) => format!("approval required: {detail}"),
         Refusal::SandboxUnavailable(detail) => format!("sandbox unavailable: {detail}"),
+        Refusal::Mcp(detail) => format!("mcp tool failed: {detail}"),
     }
 }

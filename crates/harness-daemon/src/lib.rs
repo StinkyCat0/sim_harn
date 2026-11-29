@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub mod chat;
+mod lock;
 
 pub use chat::{
     approve_session, chat_once, chat_once_with, list_sessions, undo_session, ChatError,
@@ -30,11 +31,13 @@ pub use chat::{
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum JobStatus {
     Running,
     Done,
     Error,
+    Interrupted,
 }
 
 impl JobStatus {
@@ -43,8 +46,20 @@ impl JobStatus {
             JobStatus::Running => "running",
             JobStatus::Done => "done",
             JobStatus::Error => "error",
+            JobStatus::Interrupted => "interrupted",
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobRecord {
+    status: JobStatus,
+    steps: Vec<StepRecord>,
+    outcome: Option<ChatOutcome>,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
 }
 
 struct Job {
@@ -53,6 +68,104 @@ struct Job {
     outcome: Option<ChatOutcome>,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl Job {
+    fn record(&self) -> JobRecord {
+        JobRecord {
+            status: self.status,
+            steps: self.steps.clone(),
+            outcome: self.outcome.clone(),
+            error: self.error.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+fn jobs_dir(root: &Path) -> PathBuf {
+    root.join(".sim_harn").join("jobs")
+}
+
+fn job_path(root: &Path, id: &str) -> PathBuf {
+    jobs_dir(root).join(format!("{id}.json"))
+}
+
+fn persist_job(root: &Path, id: &str, job: &Job) {
+    let dir = jobs_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = job_path(root, id);
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let Ok(bytes) = serde_json::to_vec_pretty(&job.record()) else {
+        return;
+    };
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_jobs(root: &Path) -> HashMap<String, Job> {
+    let mut jobs = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(jobs_dir(root)) else {
+        return jobs;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut record) = serde_json::from_str::<JobRecord>(&text) else {
+            continue;
+        };
+        if record.status == JobStatus::Running {
+            record.status = JobStatus::Interrupted;
+            record.error =
+                Some("daemon restarted before this turn finished; rerun the prompt".to_string());
+            record.updated_at = now_ms();
+            let job = Job {
+                status: record.status,
+                steps: record.steps,
+                outcome: record.outcome,
+                error: record.error,
+                cancel: Arc::new(AtomicBool::new(false)),
+                created_at: record.created_at,
+                updated_at: record.updated_at,
+            };
+            persist_job(root, id, &job);
+            jobs.insert(id.to_string(), job);
+        } else {
+            jobs.insert(
+                id.to_string(),
+                Job {
+                    status: record.status,
+                    steps: record.steps,
+                    outcome: record.outcome,
+                    error: record.error,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    created_at: record.created_at,
+                    updated_at: record.updated_at,
+                },
+            );
+        }
+    }
+    jobs
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -78,9 +191,10 @@ fn new_token() -> String {
 }
 
 pub fn router(root: PathBuf) -> Router {
+    let loaded = load_jobs(&root);
     let state = AppState {
         root: Arc::new(root),
-        jobs: Arc::new(Mutex::new(HashMap::new())),
+        jobs: Arc::new(Mutex::new(loaded)),
         token: Arc::new(new_token()),
     };
     Router::new()
@@ -106,6 +220,7 @@ pub fn router(root: PathBuf) -> Router {
         .route("/api/runs/{id}/trace", get(run_trace))
         .route("/api/evals", get(evals))
         .route("/api/evals/{id}", get(eval))
+        .route("/api/sim/summary", get(sim_summary))
         .route("/api/sim/{run}", get(sim))
         .route("/api/sandbox", get(sandbox))
         .route("/api/sandbox/exec", post(sandbox_exec))
@@ -329,6 +444,7 @@ async fn chat_turn(
         Err(error @ (ChatError::NoProvider | ChatError::BadRequest(_))) => {
             Err((StatusCode::BAD_REQUEST, error.to_string()))
         }
+        Err(error @ ChatError::Busy(_)) => Err((StatusCode::CONFLICT, error.to_string())),
         Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
     }
 }
@@ -338,6 +454,7 @@ fn chat_error_response(error: ChatError) -> (StatusCode, String) {
         ChatError::NoProvider | ChatError::BadRequest(_) => {
             (StatusCode::BAD_REQUEST, error.to_string())
         }
+        ChatError::Busy(_) => (StatusCode::CONFLICT, error.to_string()),
         ChatError::Io(_) | ChatError::Internal(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
@@ -363,24 +480,28 @@ async fn chat_job_start(
     let job_id = next_job_id();
     let cancel = Arc::new(AtomicBool::new(false));
     {
+        let now = now_ms();
         let mut jobs = state.jobs.lock().expect("job lock");
-        jobs.insert(
-            job_id.clone(),
-            Job {
-                status: JobStatus::Running,
-                steps: Vec::new(),
-                outcome: None,
-                error: None,
-                cancel: Arc::clone(&cancel),
-            },
-        );
+        let job = Job {
+            status: JobStatus::Running,
+            steps: Vec::new(),
+            outcome: None,
+            error: None,
+            cancel: Arc::clone(&cancel),
+            created_at: now,
+            updated_at: now,
+        };
+        persist_job(&state.root, &job_id, &job);
+        jobs.insert(job_id.clone(), job);
     }
 
     let root = (*state.root).clone();
     let jobs = Arc::clone(&state.jobs);
     let steps_jobs = Arc::clone(&jobs);
+    let steps_root = root.clone();
     let steps_id = job_id.clone();
     let final_id = job_id.clone();
+    let final_root = root.clone();
     let model = request.policy.as_deref() != Some("scripted");
     let prompt = request.prompt;
     let session = request.session;
@@ -393,6 +514,8 @@ async fn chat_job_start(
             if let Ok(mut jobs) = steps_jobs.lock() {
                 if let Some(job) = jobs.get_mut(&steps_id) {
                     job.steps.push(step.clone());
+                    job.updated_at = now_ms();
+                    persist_job(&steps_root, &steps_id, job);
                 }
             }
         })),
@@ -426,6 +549,8 @@ async fn chat_job_start(
                 job.error = Some("chat worker panicked".to_string());
             }
         }
+        job.updated_at = now_ms();
+        persist_job(&final_root, &final_id, job);
     });
 
     Json(json!({ "jobId": job_id }))
@@ -467,6 +592,9 @@ async fn chat_job_cancel(
         .get(&id)
         .ok_or((StatusCode::NOT_FOUND, format!("job {id}")))?;
     job.cancel.store(true, Ordering::SeqCst);
+    if let Some(job) = jobs.get(&id) {
+        persist_job(&state.root, &id, job);
+    }
     Ok(Json(json!({ "cancelled": true })))
 }
 
@@ -607,6 +735,77 @@ async fn eval(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
 }
 
+async fn sim_summary(State(state): State<AppState>) -> Json<Value> {
+    let dir = state.root.join(".sim_harn").join("sim");
+    let mut records = 0u32;
+    let mut problems = 0u32;
+    let mut attempts = 0u32;
+    let mut accepted = 0u32;
+    let mut fixed = 0u32;
+    let mut missed = 0u32;
+    let mut passed = 0u64;
+    let mut total = 0u64;
+    let mut latest = 0u64;
+    let mut domains = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<harness_schema::SimRecord>(&text) else {
+                continue;
+            };
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    latest = latest.max(
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_millis() as u64)
+                            .unwrap_or(0),
+                    );
+                }
+            }
+            records += 1;
+            problems += record.problems.len() as u32;
+            for problem in &record.problems {
+                for attempt in &problem.attempts {
+                    attempts += 1;
+                    fixed += attempt.fixed.len() as u32;
+                    missed += attempt.missed.len() as u32;
+                    if attempt.accepted {
+                        accepted += 1;
+                        passed += u64::from(attempt.passed);
+                        total += u64::from(attempt.total);
+                    }
+                    if !attempt.domain.is_empty() {
+                        domains.insert(attempt.domain.clone());
+                    }
+                }
+            }
+        }
+    }
+    let accepted_pass_rate = if total == 0 {
+        0.0
+    } else {
+        100.0 * passed as f64 / total as f64
+    };
+    Json(json!({
+        "records": records,
+        "problems": problems,
+        "attempts": attempts,
+        "accepted": accepted,
+        "fixed": fixed,
+        "missed": missed,
+        "acceptedPassRate": accepted_pass_rate,
+        "domains": domains,
+        "latestMs": latest,
+    }))
+}
+
 async fn sim(
     State(state): State<AppState>,
     AxumPath(run): AxumPath<String>,
@@ -662,6 +861,7 @@ async fn sandbox_exec(
 
 pub async fn serve(port: u16) -> std::io::Result<()> {
     let root = std::env::current_dir()?;
+    let _daemon_lock = lock::daemon_lock(&root)?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
     let addr = listener.local_addr()?;
     println!("sim_harn listening on http://{addr}");
@@ -684,6 +884,7 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 async fn desktop() -> std::io::Result<()> {
     let root = std::env::current_dir()?;
+    let _daemon_lock = lock::daemon_lock(&root)?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let addr = listener.local_addr()?;
     let url = format!("http://{addr}");
@@ -910,6 +1111,35 @@ mod tests {
             .join(first.run_id.as_str())
             .join("manifest.json")
             .is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn running_jobs_are_recovered_as_interrupted() {
+        let root = temp_root("job-recover");
+        let jobs = root.join(".sim_harn").join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let record = JobRecord {
+            status: JobStatus::Running,
+            steps: Vec::new(),
+            outcome: None,
+            error: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        std::fs::write(
+            jobs.join("job-1.json"),
+            serde_json::to_vec_pretty(&record).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_jobs(&root);
+        let job = loaded.get("job-1").expect("job loaded");
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert!(job.error.as_deref().unwrap_or("").contains("restarted"));
+        let persisted: JobRecord =
+            serde_json::from_str(&std::fs::read_to_string(jobs.join("job-1.json")).unwrap())
+                .unwrap();
+        assert_eq!(persisted.status, JobStatus::Interrupted);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

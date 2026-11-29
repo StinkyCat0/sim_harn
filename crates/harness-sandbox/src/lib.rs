@@ -269,6 +269,9 @@ fn tune(cmd: &mut std::process::Command) {
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
+            // If the daemon dies without unwinding, the kernel kills the
+            // sandbox leader instead of leaving a tool process orphaned.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             Ok(())
         });
     }

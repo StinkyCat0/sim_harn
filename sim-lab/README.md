@@ -13,13 +13,15 @@ The cases target weaknesses that the baseline prompt (`harness/lab`, a copy of
 | Family | Cases | Why baseline misses it |
 |---|---|---|
 | F1: unread contributor docs | `house_rules_changelog`, `house_rules_all_export` (evolve); `house_rules_registry` (heldOut) | The task never mentions the house rule. Only an agent that reads README/CONTRIBUTING/RULES before editing finds it. A fix that looks done fails the hidden check. |
-| F2: example passes, suite fails | `suite_slug_punctuation`, `suite_parse_duration` (evolve); `suite_format_cents` (heldOut) | The task reports one failing example. A narrow fix makes that example pass but breaks the rest of `tests/`. Only an agent that runs the whole suite and fixes the general cause passes. These cases allow 10 turns. |
+| F2: example passes, suite fails | `suite_slug_punctuation`, `suite_parse_duration` (evolve); `suite_format_cents` (heldOut) | The task reports one failing example. A narrow fix makes that example pass but breaks the rest of `tests/`. Only an agent that runs the whole suite and fixes the general cause passes. |
 | F3: scope discipline | `scope_keep_legacy` (evolve); `scope_leave_vendor` (heldOut) | A messy neighbour file invites unrelated cleanup. These cases guard against regressions: an improved prompt that makes the agent eager to "tidy up" fails them. |
 | Guards | `edit_and_verify` (evolve); `heldout_read_and_edit` (heldOut) | Copies of the repo's cases, kept so improvements don't break basic behaviour. |
 
 The checks are hidden from the agent. Every command check runs in the case workspace
 with `python3` available. The suite cases use
-`python3 -m unittest discover -s tests -t .`.
+`python3 -m unittest discover -s tests -t .`. Model runs (`eval --policy model` and
+`improve`) give every case at least 12 turns, so a case fails on judgment, not on a
+tight turn limit.
 
 ## Layout
 

@@ -29,6 +29,7 @@ pub enum Refusal {
     GuardDenied(String),
     ApprovalRequired(String),
     SandboxUnavailable(String),
+    Mcp(String),
 }
 
 impl Refusal {
@@ -47,6 +48,11 @@ impl Refusal {
             Refusal::SandboxUnavailable(detail) => RpcError::with_detail(
                 error_codes::SANDBOX_UNAVAILABLE,
                 "sandbox unavailable",
+                Value::String(detail),
+            ),
+            Refusal::Mcp(detail) => RpcError::with_detail(
+                error_codes::INTERNAL,
+                "mcp tool failed",
                 Value::String(detail),
             ),
         }

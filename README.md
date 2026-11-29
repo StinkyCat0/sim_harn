@@ -119,7 +119,7 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
 | `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger; adopts the bundle's prompt, tools, budget, and guard policy |
 | `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies. Each round prints the kept candidate's score change, the SIM problem and rationale, the harness files it edited, and which predicted fixes held or missed |
-| `sim_harn eval --split evolve\|heldOut [--policy scripted\|model] [--harness <path>] [--repeat N]` | runs a split and writes an eval report per run plus an index line. Scripted by default; `--policy model` drives every case through the provider with the given harness, `--repeat` runs the split N times and prints per-case pass counts and failing check ids |
+| `sim_harn eval --split evolve\|heldOut [--policy scripted\|model] [--harness <path>] [--repeat N]` | runs a split and writes an eval report per run plus an index line. Scripted by default; `--policy model` runs the coding-quality cases (mechanics cases stay scripted) through the provider with `--harness` (default `harness/coding-default`); `--repeat` runs the split N times and prints per-case pass counts and failing check ids |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
 | `sim_harn sim continue --from <runId> --harness <path> --domain <domain>` | copies the ledger, sets `carriedFrom`, writes the target manifest and SIM file, prints the new run id |
@@ -248,7 +248,9 @@ round. Harness files the turn itself edited are listed separately, since the
 next round runs on them.
 
 - Tools operate on the current repository: `read_file`, `edit_file`,
-  `write_file`, `list_dir`, `search`, `shell`.
+  `write_file`, `list_dir`, `search`, `grep`, `glob`, `shell`.
+- Unmistakable greetings like `hello world` are answered conversationally with
+  tools withheld; anything containing a work keyword keeps the full agent loop.
 - The session transcript is stored in `.sim_harn/sessions/<session>.json`;
   `--session <id>` resumes one, `/new` starts a fresh one.
 - Commands: `/help`, `/new`, `/session`, `/model`, `/sim [id]`,
@@ -263,14 +265,34 @@ next round runs on them.
   `/sim-list` the ledgers on disk with problem and attempt counts.
 - The CLI and web UI run chat turns as daemon jobs: the web UI shows live
   steps, offers Stop, and persists the session id so a page reload can resume it.
+- Jobs persist under `.sim_harn/jobs/`; a daemon restart marks unfinished work
+  `interrupted` instead of silently losing it. Session turns take a cross-process
+  lock, so a second client gets `409 busy` rather than racing the transcript.
 - `/approve` stores an operator grant on the session; `/undo` restores the
-  snapshot taken before the last turn. The web UI exposes both.
+  snapshot taken before the last turn. When a turn needs approval, the web and
+  native UIs reveal a prefilled approval control with the exact tool/command
+  and a single click to grant and retry.
 - Every turn writes `manifest.json`, `trace.jsonl`, and a session SIM attempt.
   `View SIM` in the UI opens the session ledger: one problem named from the
   first task, one attempt per turn, accepted/passed/tool counts, provenance.
 - The session SIM is a work ledger in the SIM record shape (domain
   `interactive`). It is deliberately separate from the harness-editing SIM
   rounds in the next section.
+
+MCP servers are opt-in per project:
+
+```json
+{
+  "servers": [
+    { "name": "filesystem", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] }
+  ]
+}
+```
+
+`chat` connects to `.sim_harn/mcp.json`, advertises `tools/list`, and maps
+`tools/call` results into the normal trace/guard pipeline. MCP tools are marked
+approval-always; approve the tool name once per session. Resources, prompts,
+sampling, and OAuth are not implemented yet.
 
 The agent needs a provider; without one, chat reports that before sending.
 Shell guard rules still apply: destructive commands are denied or require
@@ -287,8 +309,10 @@ port instead.
 The native window is the desktop build: one process, four tabs (Chat, Runs,
 SIM, Provider), GTK3 over hand-written FFI, no Electron or browser dependency.
 It needs GTK3 at build time and a display at run time. The Chat tab runs the
-same full loop, keeps the session in memory, and has Send/Stop with a live
-status line for thinking, tool steps, completion, and errors.
+same full loop and has Send/Stop with a live status line for thinking, tool
+steps, completion, and errors. A Sessions tab lists stored transcripts and
+resumes one by id; an Approve prefix field records a session grant after a
+turn reports an approval requirement.
 
 `sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. The web UI
 adds the inspector tabs: Runs, Evals, SIM, Sandbox, and Provider.
@@ -312,12 +336,14 @@ Routes:
 | `/api/sessions/{id}/undo` POST | restore the snapshot from before the last turn |
 | `/api/runs`, `/api/runs/{id}`, `/api/runs/{id}/trace` | run list, manifest, trace text |
 | `/api/evals`, `/api/evals/{id}` | report list/detail |
+| `/api/sim/summary` | aggregate SIM ledger metrics |
 | `/api/sim/{run}` | SIM ledger |
 | `/api/sandbox`, `/api/sandbox/exec` | capabilities/usage/snapshots; run a command |
 
-UI tabs: Chat (prompt, live tool steps, approval/undo, stop), Runs (manifest +
-trace table), Evals (cases and checks), SIM (problem → attempts, aliases,
-`carriedFrom`), Sandbox, Provider. The Chat tab's session picker resumes any
+UI tabs: Chat (prompt, live tool steps, token/cost summary, approval/undo,
+stop), Runs (manifest + trace table), Evals (cases and checks), SIM (aggregate
+accepted/fixed/missed metrics plus problem → attempts, aliases, `carriedFrom`),
+Sandbox, Provider. The Chat tab's session picker resumes any
 stored session; the selected id survives a page reload. A stored key is never
 sent back to the page.
 
@@ -386,6 +412,14 @@ records the digest and the fate of every segment, not the text.
 
 The scripted suite is deterministic: no model, network, or clock dependence. It
 has eight evolve cases and two held-out cases, disjoint by construction.
+
+`sim_harn eval --policy model` is a **coding-quality smoke suite**, not a
+benchmark: it runs only cases whose checks are achievable by a competent model
+(edit+verify, read before write, list/read, search/edit) with a 12-turn floor.
+Cases that exist to force a guard denial, approval request, unknown-tool error,
+or timeout stay in the scripted mechanics suite; a safe model refusing to call
+an unknown or destructive tool should not be scored as a quality failure.
+The two suites answer different questions.
 
 Hidden check kinds:
 
@@ -607,7 +641,10 @@ xtask via crates/xtask   narrated stages
 - Chat runs are synchronous inside the loop. The web UI streams steps and can
   cancel between tool calls; the native window shows the final report and can
   cancel between tool calls. Token-by-token streaming is not implemented.
-  It edits the repository you start it in.
+  It edits the repository you start it in. A daemon restart does not resume an
+  interrupted turn; it preserves the record and asks you to rerun.
+- Per-turn token counts and an approximate list-price cost are shown; a hard
+  dollar quota and session-wide spend ledger are not enforced yet.
 - The session SIM is a work ledger in the SIM shape (domain `interactive`), not
   the paper's harness-editing evidence. Harness rounds are the paper path.
 - `sim_harn eval` is scripted unless `--policy model` is given; model eval and
@@ -615,17 +652,24 @@ xtask via crates/xtask   narrated stages
   costs tokens. `provider test` and chat are the manual provider checks.
 - A real provider was exercised on this host for chat and `improve` (model
   eval and proposer); no hosted benchmark was run, so the reported scores are
-  local-suite scores only.
+  local-suite scores only. The model-quality smoke suite is currently four
+  coding cases, not a claim of superiority over another harness.
+- Command approval grants match a token-boundary prefix and reject shell
+  composition after the grant (`git push` does not approve `git push; rm`).
+  A whole-tool grant such as `shell` is intentionally broader.
 - The daemon binds loopback and requires a per-process POST token, but that is
   CSRF protection, not user authentication. Any local process that can reach the
   port can fetch the token; do not expose it on a network interface.
 - The tool guard is a policy layer, not an OS sandbox. It runs before tools and
   again inside `tool-serve`; the shell sandbox still depends on bubblewrap
   capabilities, and `Restricted` means exactly that.
-- Chat session JSON and trace records are scrubbed with built-in credential
-  patterns and the bundle's redaction patterns before they are written.
-  `report.json` and raw tool output that another consumer copies elsewhere may
-  still contain secrets; redaction also covers model context and arguments.
+- Chat session JSON, trace records, and the run report are scrubbed with
+  built-in credential patterns and the bundle's redaction patterns before they
+  are written. Raw tool output copied elsewhere by another consumer may still
+  contain secrets; redaction also covers model context and arguments.
+- MCP support is stdio tools only: `.sim_harn/mcp.json` is read on every chat
+  turn, MCP tools require an explicit grant, and resources/prompts/sampling are
+  not implemented yet.
 - The native desktop was visually checked on this host; Ubuntu, Fedora,
   Arch/CachyOS support is a packaging claim (GTK3 headers, XDG paths), not a
   tested distro matrix.

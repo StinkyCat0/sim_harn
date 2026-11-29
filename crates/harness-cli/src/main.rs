@@ -416,7 +416,13 @@ fn eval(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let harness = flag(args, "--harness").map(PathBuf::from);
+    // A model needs a real prompt and tool catalog, so a model run without
+    // `--harness` uses the default bundle.
+    let harness = match flag(args, "--harness") {
+        Some(path) => Some(PathBuf::from(path)),
+        None if policy_kind == "model" => Some(root.join("harness").join("coding-default")),
+        None => None,
+    };
     if let Some(harness) = &harness {
         if let Err(error) = harness_artifact::load_profile(harness) {
             eprintln!("sim_harn eval: {error}");
@@ -430,6 +436,7 @@ fn eval(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(RUN_FAILED);
         };
+        println!("model eval: this uses the provider and costs tokens");
         Box::new(ModelCases {
             config: resolved.config,
         })
@@ -441,18 +448,29 @@ fn eval(args: &[String]) -> ExitCode {
     let progress = Progress::stdout();
     let mut reports = Vec::with_capacity(repeat as usize);
     for run in 1..=repeat {
+        if !legacy && repeat > 1 {
+            progress.line(&heading(format!("run {run}/{repeat}")));
+        }
+        let mut observe = |event: harness_eval::CaseEvent<'_>| progress.case(event);
         let result = if legacy {
             harness_eval::run_split_with_harness(&root, split, harness.as_deref(), &*policy)
+        } else if policy_kind == "model" {
+            // Model runs score coding quality only; guard, approval,
+            // unknown-tool, and timeout cases stay in the scripted suite.
+            harness_eval::run_model_split_observed(
+                &root,
+                split,
+                harness.as_deref(),
+                &*policy,
+                &mut observe,
+            )
         } else {
-            if repeat > 1 {
-                progress.line(&heading(format!("run {run}/{repeat}")));
-            }
             harness_eval::run_split_observed(
                 &root,
                 split,
                 harness.as_deref(),
                 &*policy,
-                &mut |event| progress.case(event),
+                &mut observe,
             )
         };
         match result {
@@ -571,7 +589,7 @@ impl Evaluator for HarnessEvaluator<'_> {
         let mut title = Rich::default();
         title.push(Tone::Accent, format!("  candidate #{candidate}"));
         self.progress.line(&title);
-        let report = harness_eval::run_split_observed(
+        let report = harness_eval::run_model_split_observed(
             &config.project_root,
             self.split,
             Some(harness),
@@ -738,37 +756,36 @@ fn improve(args: &[String]) -> ExitCode {
     let provider_config = resolved.config;
     let label = policy_label(provider_config.kind, &provider_config.model);
 
-    let case_count = match harness_eval::split::load(&root, split) {
-        Ok(cases) => cases.len(),
-        Err(error) => {
-            eprintln!("sim_harn improve: {error}");
-            return ExitCode::from(RUN_FAILED);
-        }
-    };
-    println!(
-        "model eval: {case_count} cases per candidate, about {} agent sessions in all; this uses the provider",
-        case_count * (1 + rounds as usize * k)
-    );
+    println!("model eval: this uses the provider and costs tokens");
 
     let progress = Progress::stdout();
     progress.line(&heading("baseline"));
     let cases = ModelCases {
         config: provider_config.clone(),
     };
-    let baseline =
-        match harness_eval::run_split_observed(&root, split, Some(&harness), &cases, &mut |event| {
-            progress.case(event)
-        }) {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("sim_harn improve: baseline eval: {error}");
-                return ExitCode::from(RUN_FAILED);
-            }
-        };
+    // Same case set and turn floor as `eval --policy model`: candidates are
+    // scored on coding quality, not on the scripted mechanics cases.
+    let baseline = match harness_eval::run_model_split_observed(
+        &root,
+        split,
+        Some(&harness),
+        &cases,
+        &mut |event| progress.case(event),
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("sim_harn improve: baseline eval: {error}");
+            return ExitCode::from(RUN_FAILED);
+        }
+    };
     let baseline_score = baseline.score;
     println!(
-        "baseline {}/{}  score {:.2}",
-        baseline.passed, baseline.total, baseline.score
+        "baseline {}/{}  score {:.2} · {} cases per candidate, about {} more agent sessions",
+        baseline.passed,
+        baseline.total,
+        baseline.score,
+        baseline.total,
+        baseline.total as usize * rounds as usize * k
     );
     let mut feedback = feedback_from_report(
         &root,

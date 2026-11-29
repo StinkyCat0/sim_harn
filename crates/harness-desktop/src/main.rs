@@ -70,6 +70,8 @@ extern "C" {
     fn gtk_widget_show_all(widget: *mut c_void);
     fn gtk_widget_set_sensitive(widget: *mut c_void, sensitive: c_int);
     fn gtk_widget_set_name(widget: *mut c_void, name: *const c_char);
+    fn gtk_widget_set_no_show_all(widget: *mut c_void, no_show_all: c_int);
+    fn gtk_widget_set_visible(widget: *mut c_void, visible: c_int);
     fn gtk_widget_set_margin_start(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_end(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_top(widget: *mut c_void, margin: c_int);
@@ -128,12 +130,18 @@ struct App {
     chat_send: *mut c_void,
     chat_stop: *mut c_void,
     chat_status: *mut c_void,
+    approval_entry: *mut c_void,
+    approval_row: *mut c_void,
     chat_cancel: Arc<AtomicBool>,
     chat_log: String,
     chat_busy: bool,
+    last_prompt: Option<String>,
     session: Option<String>,
     runs_buffer: *mut c_void,
     runs_text: String,
+    session_entry: *mut c_void,
+    sessions_buffer: *mut c_void,
+    sessions_text: String,
     sim_entry: *mut c_void,
     sim_buffer: *mut c_void,
     sim_text: String,
@@ -148,6 +156,7 @@ enum Update {
     Chat(Arc<Mutex<Option<Result<ChatDone, String>>>>),
     Progress(String),
     Runs(Result<String, String>),
+    Sessions(Result<String, String>),
     Sim(Result<String, String>),
     Provider(Result<String, String>),
 }
@@ -162,6 +171,11 @@ struct ChatDone {
     tool_calls: u32,
     steps: usize,
     duration_ms: u64,
+    tokens_in: u32,
+    tokens_out: u32,
+    estimated_cost_usd: f64,
+    approvals_required: u32,
+    pending_approvals: Vec<harness_loop::run_report::PendingApproval>,
 }
 
 impl App {
@@ -175,12 +189,18 @@ impl App {
             chat_send: std::ptr::null_mut(),
             chat_stop: std::ptr::null_mut(),
             chat_status: std::ptr::null_mut(),
+            approval_entry: std::ptr::null_mut(),
+            approval_row: std::ptr::null_mut(),
             chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_log,
             chat_busy: false,
+            last_prompt: None,
             session: None,
             runs_buffer: std::ptr::null_mut(),
             runs_text: String::new(),
+            session_entry: std::ptr::null_mut(),
+            sessions_buffer: std::ptr::null_mut(),
+            sessions_text: String::new(),
             sim_entry: std::ptr::null_mut(),
             sim_buffer: std::ptr::null_mut(),
             sim_text: String::new(),
@@ -288,6 +308,19 @@ unsafe fn app_mut(data: *mut c_void) -> &'static mut App {
     }
 }
 
+unsafe fn set_approval_visible(app: &App, visible: bool) {
+    if app.approval_row.is_null() {
+        return;
+    }
+    if visible {
+        gtk_widget_set_no_show_all(app.approval_row, 0);
+        gtk_widget_show_all(app.approval_row);
+    } else {
+        gtk_widget_set_no_show_all(app.approval_row, 1);
+        gtk_widget_set_visible(app.approval_row, 0);
+    }
+}
+
 unsafe fn set_chat_status(app: &App, text: &str) {
     if !app.chat_status.is_null() {
         gtk_label_set_text(app.chat_status, cstring(text).as_ptr());
@@ -308,6 +341,8 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.chat_busy = true;
+    app.last_prompt = Some(prompt.clone());
+    set_approval_visible(app, false);
     app.chat_cancel.store(false, Ordering::SeqCst);
     gtk_widget_set_sensitive(app.chat_send, 0);
     gtk_widget_set_sensitive(app.chat_stop, 1);
@@ -359,12 +394,44 @@ unsafe extern "C" fn on_chat_stop(_button: *mut c_void, data: *mut c_void) {
     set_chat_status(app, "stopping after the current tool call…");
 }
 
+unsafe extern "C" fn on_chat_approve(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    let Some(session) = app.session.clone() else {
+        set_chat_status(app, "no session to approve");
+        return;
+    };
+    if app.chat_busy {
+        set_chat_status(app, "wait for the running turn before approving");
+        return;
+    }
+    let prefix = entry_text(app.approval_entry).trim().to_string();
+    if prefix.is_empty() {
+        set_chat_status(app, "enter an approval prefix or tool name");
+        return;
+    }
+    let root = app.root.clone();
+    match harness_daemon::chat::approve_session(&root, &session, &prefix) {
+        Ok(grants) => {
+            set_chat_status(
+                app,
+                &format!(
+                    "approved {prefix:?}; grants: {} · send the prompt again",
+                    grants.len()
+                ),
+            );
+            set_entry_text(app.approval_entry, "");
+        }
+        Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
+    }
+}
+
 unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     if app.chat_busy {
         return;
     }
     app.session = None;
+    set_approval_visible(app, false);
     app.chat_log = chat_intro(&app.root);
     set_buffer_text(app.chat_history, &app.chat_log);
     set_chat_status(app, "new session");
@@ -376,6 +443,44 @@ unsafe extern "C" fn on_runs_refresh(_button: *mut c_void, data: *mut c_void) {
     std::thread::spawn(move || {
         schedule(Update::Runs(load_runs(&root)));
     });
+}
+
+unsafe extern "C" fn on_sessions_refresh(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    let root = app.root.clone();
+    std::thread::spawn(move || {
+        let sessions = harness_daemon::list_sessions(&root);
+        let mut text = String::from("Recent sessions\n\n");
+        if sessions.is_empty() {
+            text.push_str("No sessions yet. Start a chat turn.\n");
+        }
+        for session in sessions {
+            text.push_str(&format!(
+                "{}  grants={} snapshot={}\n",
+                session.id,
+                session.grants.len(),
+                if session.has_snapshot { "yes" } else { "no" }
+            ));
+        }
+        schedule(Update::Sessions(Ok(text)));
+    });
+}
+
+unsafe extern "C" fn on_session_resume(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    if app.chat_busy {
+        return;
+    }
+    let id = entry_text(app.session_entry).trim().to_string();
+    if id.is_empty() {
+        set_chat_status(app, "enter a session id to resume");
+        return;
+    }
+    app.session = Some(id.clone());
+    set_chat_status(app, &format!("resuming session {id}; send the next prompt"));
+    app.chat_append(&format!(
+        "Resuming session {id}. The next prompt continues it.\n\n"
+    ));
 }
 
 unsafe extern "C" fn on_sim_load(_button: *mut c_void, data: *mut c_void) {
@@ -442,17 +547,59 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "sim_harn: {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms]\n[run {} · session {}]\n\n",
+                        "sim_harn: {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms · {} in / {} out tokens · ~${:.4}{}]\n[run {} · session {}]\n\n",
                         done.status, reason, done.turns, done.tool_calls, done.steps,
-                        done.duration_ms, done.run_id, done.session_id
+                        done.duration_ms, done.tokens_in, done.tokens_out,
+                        done.estimated_cost_usd,
+                        if done.approvals_required > 0 {
+                            format!(" · {} approval(s): enter a prefix below", done.approvals_required)
+                        } else {
+                            String::new()
+                        },
+                        done.run_id, done.session_id
                     ));
-                    set_chat_status(
-                        app,
-                        &format!(
-                            "{} · {} turn(s) · {} tool(s) · {} ms",
-                            done.status, done.turns, done.tool_calls, done.duration_ms
-                        ),
-                    );
+                    if let Some(pending) = done.pending_approvals.first() {
+                        if let Some(command) = pending
+                            .arguments
+                            .get("command")
+                            .and_then(|value| value.as_str())
+                        {
+                            set_entry_text(app.approval_entry, command);
+                            set_chat_status(
+                                app,
+                                &format!(
+                                    "approval needed for {}: {} — click Approve",
+                                    pending.tool, command
+                                ),
+                            );
+                        } else {
+                            set_entry_text(app.approval_entry, &pending.tool);
+                            set_chat_status(
+                                app,
+                                &format!("approval needed for {} — click Approve", pending.tool),
+                            );
+                        }
+                    } else {
+                        set_chat_status(
+                            app,
+                            &format!(
+                                "{} · {} turn(s) · {} tool(s) · {} ms · ~${:.4}{}",
+                                done.status,
+                                done.turns,
+                                done.tool_calls,
+                                done.duration_ms,
+                                done.estimated_cost_usd,
+                                if done.approvals_required > 0 {
+                                    format!(
+                                        " · {} approval(s) need a prefix",
+                                        done.approvals_required
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                        );
+                    }
                 }
                 Some(Err(message)) => {
                     app.chat_append(&format!("error: {message}\n\n"));
@@ -473,6 +620,16 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
             Err(message) => {
                 app.runs_text = format!("error: {message}\n");
                 set_buffer_text(app.runs_buffer, &app.runs_text);
+            }
+        },
+        Update::Sessions(result) => match result {
+            Ok(text) => {
+                app.sessions_text = text;
+                set_buffer_text(app.sessions_buffer, &app.sessions_text);
+            }
+            Err(message) => {
+                app.sessions_text = format!("error: {message}\n");
+                set_buffer_text(app.sessions_buffer, &app.sessions_text);
             }
         },
         Update::Sim(result) => match result {
@@ -509,6 +666,11 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         tool_calls: outcome.tool_calls,
         steps: outcome.steps.len(),
         duration_ms: outcome.duration_ms,
+        tokens_in: outcome.tokens_in,
+        tokens_out: outcome.tokens_out,
+        estimated_cost_usd: outcome.estimated_cost_usd,
+        approvals_required: outcome.approvals_required,
+        pending_approvals: outcome.pending_approvals.clone(),
     }
 }
 
@@ -805,10 +967,18 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
     let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
     gtk_widget_set_sensitive(chat_stop, 0);
+    let approval_entry = gtk_entry_new();
+    let chat_approve = gtk_button_new_with_label(cstring("Approve").as_ptr());
     gtk_box_pack_start(chat_row, chat_entry, 1, 1, 0);
     gtk_box_pack_start(chat_row, chat_new, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_send, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_stop, 0, 0, 0);
+    let approval_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(approval_row, approval_entry, 1, 1, 0);
+    gtk_box_pack_start(approval_row, chat_approve, 0, 0, 0);
+    gtk_box_pack_start(chat_page, approval_row, 0, 0, 0);
+    gtk_widget_set_no_show_all(approval_row, 1);
+    gtk_widget_set_visible(approval_row, 0);
     gtk_box_pack_start(chat_page, chat_row, 0, 0, 0);
     let chat_status = gtk_label_new(cstring("ready").as_ptr());
     style_widget(chat_status, "status");
@@ -826,6 +996,24 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
         text_area("Press Refresh to list runs from .sim_harn/runs/.\n");
     gtk_box_pack_start(runs_page, runs_scroll, 1, 1, 0);
     gtk_notebook_append_page(notebook, runs_page, tab_label("Runs"));
+
+    // Sessions -----------------------------------------------------------
+    let sessions_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(sessions_page, 16);
+    let sessions_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    let sessions_refresh = gtk_button_new_with_label(cstring("Refresh").as_ptr());
+    let session_entry = gtk_entry_new();
+    let session_resume = gtk_button_new_with_label(cstring("Resume").as_ptr());
+    gtk_box_pack_start(sessions_row, sessions_refresh, 0, 0, 0);
+    gtk_box_pack_start(sessions_row, session_entry, 1, 1, 0);
+    gtk_box_pack_start(sessions_row, session_resume, 0, 0, 0);
+    gtk_box_pack_start(sessions_page, sessions_row, 0, 0, 0);
+    let (sessions_scroll, sessions_buffer) = text_area(
+        "Refresh to list stored sessions, or type an id and Resume.\n\
+         The next chat prompt continues that transcript.\n",
+    );
+    gtk_box_pack_start(sessions_page, sessions_scroll, 1, 1, 0);
+    gtk_notebook_append_page(notebook, sessions_page, tab_label("Sessions"));
 
     // SIM ----------------------------------------------------------------
     let sim_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -862,15 +1050,32 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.chat_send = chat_send;
     app.chat_stop = chat_stop;
     app.chat_status = chat_status;
+    app.approval_entry = approval_entry;
+    app.approval_row = approval_row;
     app.runs_buffer = runs_buffer;
+    app.session_entry = session_entry;
+    app.sessions_buffer = sessions_buffer;
     app.sim_entry = sim_entry;
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
 
     connect(chat_send, "clicked", on_chat_send as *const (), data);
     connect(chat_stop, "clicked", on_chat_stop as *const (), data);
+    connect(chat_approve, "clicked", on_chat_approve as *const (), data);
     connect(chat_new, "clicked", on_chat_new as *const (), data);
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
+    connect(
+        sessions_refresh,
+        "clicked",
+        on_sessions_refresh as *const (),
+        data,
+    );
+    connect(
+        session_resume,
+        "clicked",
+        on_session_resume as *const (),
+        data,
+    );
     connect(sim_load, "clicked", on_sim_load as *const (), data);
     connect(
         provider_test,

@@ -26,6 +26,7 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum ChatError {
     NoProvider,
     BadRequest(String),
+    Busy(String),
     Io(String),
     Internal(String),
 }
@@ -37,6 +38,7 @@ impl std::fmt::Display for ChatError {
                 "no provider configured: save a key in the Provider tab, export OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY, or run `sim_harn login anthropic|openai`",
             ),
             ChatError::BadRequest(message) => f.write_str(message),
+            ChatError::Busy(message) => write!(f, "busy: {message}"),
             ChatError::Io(message) => write!(f, "io: {message}"),
             ChatError::Internal(message) => write!(f, "internal: {message}"),
         }
@@ -51,7 +53,7 @@ impl From<std::io::Error> for ChatError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatOutcome {
     pub session_id: String,
@@ -67,8 +69,13 @@ pub struct ChatOutcome {
     pub context_tokens: u32,
     /// The context window that turn was assembled against.
     pub context_window: u32,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    /// Approximate list-price cost for this turn; `0.0` for local/unknown models.
+    pub estimated_cost_usd: f64,
     pub blocked: u32,
     pub approvals_required: u32,
+    pub pending_approvals: Vec<harness_loop::run_report::PendingApproval>,
     pub trace_path: String,
     pub sim_path: String,
     /// Snapshot taken before the run, the baseline `undo` restores.
@@ -197,7 +204,20 @@ pub fn chat_once_with(
         return Err(ChatError::BadRequest("prompt is too long".into()));
     }
 
-    let (session_id, chat_session) = load_session(root, session)?;
+    let requested = match session {
+        Some(id) => validate_session_id(id)?,
+        None => new_session_id(),
+    };
+    let _session_lock = crate::lock::session_lock(root, &requested).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            ChatError::Busy(format!(
+                "session `{requested}` is running in another client"
+            ))
+        } else {
+            ChatError::Io(error.to_string())
+        }
+    })?;
+    let (session_id, chat_session) = load_session(root, Some(&requested))?;
     let harness_dir = resolve_harness(root, harness)?;
     let bundle =
         load_bundle(&harness_dir).map_err(|error| ChatError::BadRequest(error.to_string()))?;
@@ -223,9 +243,22 @@ pub fn chat_once_with(
     let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
     std::fs::create_dir_all(&run_dir)?;
 
-    let dispatcher = BuiltinProvider::with_descriptors_at(root, profile.tools.clone())
+    let builtin = BuiltinProvider::with_descriptors_at(root, profile.tools.clone())
         .map_err(|error| ChatError::Io(error.to_string()))?;
-    let sandbox = dispatcher.sandbox_arc();
+    let sandbox = builtin.sandbox_arc();
+    let mcp_servers = harness_tools::mcp::load_servers(root).map_err(ChatError::BadRequest)?;
+    let mut mcp = Vec::with_capacity(mcp_servers.len());
+    for server in &mcp_servers {
+        mcp.push(
+            harness_tools::mcp::McpProvider::connect(server).map_err(|error| {
+                ChatError::BadRequest(format!("mcp `{}`: {error}", server.name))
+            })?,
+        );
+    }
+    let dispatcher = harness_tools::mcp::CompositeProvider {
+        primary: builtin,
+        mcp,
+    };
     let snapshot_before = sandbox
         .snapshot(&format!("chat-{session_id}"))
         .ok()
@@ -266,6 +299,16 @@ pub fn chat_once_with(
     ctx.guard.soft_guard = profile.soft_guard;
     ctx.cancel = options.cancel;
     ctx.on_step = options.on_step;
+    // A bare greeting should be answered, not turned into a repository sweep.
+    // Only suppress tools for an unmistakable one-liner; any code/work keyword
+    // keeps the normal agent loop.
+    if options.model && is_greeting(prompt) {
+        ctx.tools.clear();
+        ctx.config.system_prompt.push_str(
+            "\n\nConversational turn: answer the greeting directly. Do not inspect \
+             the repository, do not call tools, and do not invent work.",
+        );
+    }
 
     let manifest = RunManifest {
         v: 1,
@@ -299,8 +342,11 @@ pub fn chat_once_with(
             .closing("scripted chat turn complete"),
         ),
     };
-    let task_prompt = profile.task_prompt(prompt);
-    let report = run_loop(&task_prompt, &mut ctx, policy.as_mut());
+    // Chat is a conversation, not a benchmark task: the bundle's task template
+    // ("stop only after the verifier passes") makes greetings and questions
+    // turn into repository searches. The system prompt still carries the coding
+    // policy, tools, guard, and verification expectations.
+    let report = run_loop(prompt, &mut ctx, policy.as_mut());
 
     let snapshot_after = sandbox
         .snapshot(&format!("chat-{session_id}-after"))
@@ -344,13 +390,62 @@ pub fn chat_once_with(
         context_tokens: report.tokens,
         context_window: budget_tokens,
         duration_ms: report.duration_ms,
+        tokens_in: report.tokens_in,
+        tokens_out: report.tokens_out,
+        estimated_cost_usd: estimate_cost_usd(&label.model, report.tokens_in, report.tokens_out),
         blocked: report.blocked,
         approvals_required: report.approvals_required,
+        pending_approvals: report.pending_approvals.clone(),
         trace_path: report.trace_path.display().to_string(),
         sim_path: sim_path.display().to_string(),
         snapshot: stored_snapshot,
         files_changed,
     })
+}
+
+fn is_greeting(prompt: &str) -> bool {
+    let lower = prompt.trim().to_ascii_lowercase();
+    if lower.chars().count() > 80 {
+        return false;
+    }
+    let first = lower
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("");
+    if !matches!(
+        first,
+        "hi" | "hello" | "hey" | "yo" | "thanks" | "thank" | "good" | "morning" | "evening"
+    ) {
+        return false;
+    }
+    const WORK: &[&str] = &[
+        "fix",
+        "file",
+        "code",
+        "test",
+        "crate",
+        "repo",
+        "error",
+        "build",
+        "run",
+        "edit",
+        "read",
+        "write",
+        "search",
+        "shell",
+        "cargo",
+        "git",
+        "compile",
+        "debug",
+        "function",
+        "implement",
+        "change",
+        "review",
+        "document",
+        "refactor",
+        "bug",
+    ];
+    !WORK.iter().any(|word| lower.contains(word))
 }
 
 /// Session grants first, then one-shot grants, trimmed and deduplicated.
@@ -619,8 +714,19 @@ pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
 
 /// Grant a tool name or command prefix for the rest of the session. The grant
 /// is stored on the session and appended to `.sim_harn/approvals.jsonl`.
+fn lock_session(root: &Path, id: &str) -> Result<crate::lock::FileLock, ChatError> {
+    crate::lock::session_lock(root, id).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            ChatError::Busy(format!("session `{id}` is running in another client"))
+        } else {
+            ChatError::Io(error.to_string())
+        }
+    })
+}
+
 pub fn approve_session(root: &Path, session: &str, prefix: &str) -> Result<Vec<String>, ChatError> {
     let id = validate_session_id(session)?;
+    let _lock = lock_session(root, &id)?;
     let prefix = prefix.trim();
     if prefix.is_empty() {
         return Err(ChatError::BadRequest(
@@ -651,6 +757,7 @@ pub fn approve_session(root: &Path, session: &str, prefix: &str) -> Result<Vec<S
 /// id.
 pub fn undo_session(root: &Path, session: &str) -> Result<String, ChatError> {
     let id = validate_session_id(session)?;
+    let _lock = lock_session(root, &id)?;
     let mut state = read_session(root, &id)?;
     let snapshot = state
         .snapshot
@@ -678,6 +785,24 @@ fn write_manifest(run_dir: &Path, manifest: &RunManifest) -> Result<(), ChatErro
         .map_err(|error| ChatError::Internal(error.to_string()))?;
     std::fs::write(run_dir.join("manifest.json"), bytes)?;
     Ok(())
+}
+
+fn estimate_cost_usd(model: &str, tokens_in: u32, tokens_out: u32) -> f64 {
+    let model = model.to_ascii_lowercase();
+    let (input, output) = if model.contains("deepseek") {
+        (0.27, 1.10)
+    } else if model.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if model.contains("gpt-4o") {
+        (2.50, 10.00)
+    } else if model.contains("claude") {
+        (3.00, 15.00)
+    } else if model.contains("gemini") {
+        (1.25, 5.00)
+    } else {
+        (0.0, 0.0)
+    };
+    (f64::from(tokens_in) * input + f64::from(tokens_out) * output) / 1_000_000.0
 }
 
 fn policy_label(kind: ProviderKind, model: &str) -> PolicyRef {
@@ -901,5 +1026,32 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("custom-secret"), "{text}");
+    }
+
+    #[test]
+    fn a_second_client_gets_busy_for_the_same_session() {
+        let root = temp_root("lock");
+        seed_harness(&root).unwrap();
+        let _held = crate::lock::session_lock(&root, "s-locked").unwrap();
+        let error = chat_once_with(
+            &root,
+            "hello",
+            Some("s-locked"),
+            None,
+            ChatOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ChatError::Busy(_)), "{error:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn greetings_skip_tools_but_work_requests_do_not() {
+        assert!(is_greeting("hello world"));
+        assert!(is_greeting("Hi"));
+        assert!(is_greeting("thanks!"));
+        assert!(!is_greeting("hello, fix the failing test"));
+        assert!(!is_greeting("hello world file"));
+        assert!(!is_greeting("what is in README.md?"));
     }
 }
