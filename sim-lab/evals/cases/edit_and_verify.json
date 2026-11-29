@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "id": "edit_and_verify",
+  "name": "Edit and prove it",
+  "tags": ["evolve", "edit"],
+  "workspace": {
+    "files": [
+      { "path": "src/lib.rs", "content": "pub fn value() -> u32 {\n    1\n}\n" }
+    ]
+  },
+  "task": "Change the value returned by the function to 2, then prove the change with the narrowest check you can run.",
+  "checks": [
+    {
+      "id": "value_is_two",
+      "kind": "fileContains",
+      "spec": { "path": "src/lib.rs", "needle": "    2" }
+    },
+    {
+      "id": "verifier_passed",
+      "kind": "verifier",
+      "spec": { "command": "grep -q '    2' src/lib.rs" }
+    },
+    { "id": "completed", "kind": "status", "spec": { "status": "completed" } }
+  ],
+  "maxTurns": 6
+}

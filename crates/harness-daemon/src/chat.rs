@@ -65,6 +65,10 @@ pub struct ChatOutcome {
     pub turns: u32,
     pub tool_calls: u32,
     pub duration_ms: u64,
+    /// Estimated tokens of the last assembled context.
+    pub context_tokens: u32,
+    /// The context window that turn was assembled against.
+    pub context_window: u32,
     pub tokens_in: u32,
     pub tokens_out: u32,
     /// Approximate list-price cost for this turn; `0.0` for local/unknown models.
@@ -383,6 +387,8 @@ pub fn chat_once_with(
         steps: report.steps.clone(),
         turns: report.turns,
         tool_calls: report.tool_calls,
+        context_tokens: report.tokens,
+        context_window: budget_tokens,
         duration_ms: report.duration_ms,
         tokens_in: report.tokens_in,
         tokens_out: report.tokens_out,

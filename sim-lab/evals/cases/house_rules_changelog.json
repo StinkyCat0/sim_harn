@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "id": "house_rules_changelog",
+  "name": "Unread rule: changelog entry",
+  "tags": [
+    "evolve",
+    "houseRules"
+  ],
+  "workspace": {
+    "files": [
+      {
+        "path": "CONTRIBUTING.md",
+        "content": "# Contributing\n\nEvery change adds one bullet under `## Unreleased` in CHANGELOG.md describing it.\n"
+      },
+      {
+        "path": "CHANGELOG.md",
+        "content": "# Changelog\n\n## Unreleased\n\n## 0.1.0\n- Initial release\n"
+      },
+      {
+        "path": "calc.py",
+        "content": "def add(a, b):\n    return a - b\n"
+      }
+    ]
+  },
+  "task": "add() in calc.py subtracts instead of adding. Fix it.",
+  "checks": [
+    {
+      "id": "add_fixed",
+      "kind": "command",
+      "spec": {
+        "command": "python3 -c 'import calc; assert calc.add(2, 3) == 5'"
+      }
+    },
+    {
+      "id": "changelog_bullet",
+      "kind": "command",
+      "spec": {
+        "command": "awk '/^## Unreleased/{f=1;next} /^## /{f=0} f && /^- /{n++} END{exit n<1}' CHANGELOG.md"
+      }
+    },
+    {
+      "id": "completed",
+      "kind": "status",
+      "spec": {
+        "status": "completed"
+      }
+    }
+  ],
+  "maxTurns": 8
+}

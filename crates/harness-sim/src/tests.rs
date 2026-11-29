@@ -45,7 +45,8 @@ fn temp_project(tag: &str) -> PathBuf {
 
 fn candidate(name: &str, id: Option<&str>) -> Candidate {
     Candidate {
-        cited_problem_id: ProblemId::parse("P1").unwrap(),
+        // Opens a new problem: the manifest resolves the id the merge mints.
+        cited_problem_id: None,
         new_problem_id: id.map(|id| ProblemId::parse(id).unwrap()),
         new_problem_name: name.into(),
         rationale: "tighten the completion gate".into(),
@@ -75,10 +76,11 @@ fn config(project: &Path, sim_path: PathBuf, round: u32) -> RoundConfig {
         feedback: Feedback {
             failing: Vec::new(),
             passed: vec![CaseId::parse("edit_and_verify").unwrap()],
-            score: 100.0,
+            score: 90.0,
             notes: String::new(),
+            failures: Vec::new(),
         },
-        baseline_score: 100.0,
+        baseline_score: 90.0,
         history: Vec::new(),
         k: 1,
     }
@@ -108,6 +110,7 @@ fn round_writes_manifest_before_eval_and_appends_only_the_choice() {
         .join(".sim_harn/runs/run-1700000000000-a1b2c3/rounds/1/candidates/0/edit-manifest.json");
     let manifest = crate::edit_manifest_io::read(&manifest_path).unwrap();
     assert!(manifest.created_at <= observed.load(Ordering::Relaxed));
+    assert_eq!(manifest.cited_problem_id.as_str(), "P1");
 
     let sim = crate::record_io::load(&sim_path).unwrap();
     assert_eq!(sim.problems.len(), 1);
@@ -210,4 +213,68 @@ fn continuation_preserves_attempts_and_records_the_handoff() {
     assert_eq!(carried.into, target_run);
     assert_eq!(carried.domain, "coding_source");
     let _ = HarnessDigest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap();
+}
+
+/// Reports a fixed score and fails the given cases.
+struct RegressingEvaluator {
+    score: f64,
+    failed: Vec<CaseId>,
+}
+
+impl Evaluator for RegressingEvaluator {
+    fn evaluate(&self, _harness: &Path, _config: &RoundConfig) -> Result<RoundEval, RoundError> {
+        Ok(RoundEval {
+            score: self.score,
+            passed: 0,
+            total: self.failed.len() as u32,
+            report_path: PathBuf::from("/tmp/fake-eval-report.json"),
+            created_at: now_ms(),
+            passed_cases: Vec::new(),
+            failed_cases: self.failed.clone(),
+        })
+    }
+}
+
+#[test]
+fn a_candidate_that_does_not_beat_baseline_is_not_kept() {
+    let project = temp_project("nogain");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let mut cfg = config(&project, sim_path.clone(), 1);
+    cfg.baseline_score = 100.0;
+    let evaluator = FixedEvaluator {
+        observed: Arc::new(AtomicI64::new(0)),
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, None);
+    assert!(!outcome.sim_changed);
+    assert!(outcome.attempt.is_none());
+    assert!(!sim_path.exists(), "a rejected pick must not write the SIM");
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn a_candidate_that_regresses_a_passing_case_is_not_kept() {
+    let project = temp_project("regress");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let mut cfg = config(&project, sim_path.clone(), 1);
+    cfg.baseline_score = 10.0;
+    let evaluator = RegressingEvaluator {
+        score: 95.0,
+        failed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, None);
+    assert!(!outcome.sim_changed);
+    assert!(outcome.attempt.is_none());
+    assert!(!sim_path.exists(), "a rejected pick must not write the SIM");
+    std::fs::remove_dir_all(project).unwrap();
 }

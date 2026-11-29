@@ -15,6 +15,7 @@ use harness_schema::{
 use crate::edit_manifest_io;
 use crate::merge_policy::{self, AttemptProposal};
 use crate::prediction_check;
+use crate::problem_entry;
 use crate::proposer::{Candidate, Feedback, ProposeContext, Proposer, RoundSummary};
 use crate::record_io::{self, RecordError};
 use crate::selector::{CandidateScore, RuleSelector, SelectContext, Selector};
@@ -207,7 +208,7 @@ pub fn run_round(
             v: 1,
             run_id: config.run_id.clone(),
             round: config.round,
-            cited_problem_id: candidate.cited_problem_id.clone(),
+            cited_problem_id: addressed_problem(&sim, candidate),
             new_problem_name: candidate.new_problem_name.clone(),
             candidate_index: index as u32,
             base_harness_digest: base_digest.clone(),
@@ -257,10 +258,11 @@ pub fn run_round(
         evals.push(eval);
     }
 
-    let selected = selector.select(&SelectContext {
-        candidates: scores,
+    let picked = selector.select(&SelectContext {
+        candidates: scores.clone(),
         baseline: config.baseline_score,
     });
+    let selected = picked.filter(|index| keeps(&scores, *index, config.baseline_score));
 
     let mut attempt = None;
     let mut sim_changed = false;
@@ -327,6 +329,33 @@ pub fn run_round(
                 .collect(),
         },
     )
+}
+
+/// The keep gate, applied after any selector (rule or model): a pick is kept
+/// only if it beats the baseline (`RuleSelector::utility > 0`) and regresses
+/// no case that passed before. A pick that fails the gate keeps nothing, so
+/// the SIM ledger is unchanged and the base harness stays as it was.
+fn keeps(scores: &[CandidateScore], index: usize, baseline: f64) -> bool {
+    scores
+        .iter()
+        .find(|score| score.index == index)
+        .is_some_and(|score| score.regressions == 0 && RuleSelector::utility(score, baseline) > 0.0)
+}
+
+/// The problem an edit addresses, as its manifest records it. A candidate that
+/// cites nothing addresses the problem the merge will file it under: the entry
+/// with the same trimmed name, the id it deliberately reuses, or the id SIM
+/// mints next.
+fn addressed_problem(sim: &SimRecord, candidate: &Candidate) -> ProblemId {
+    if let Some(cited) = &candidate.cited_problem_id {
+        return cited.clone();
+    }
+    if let Some(index) = problem_entry::find_by_trimmed_name(sim, &candidate.new_problem_name) {
+        return sim.problems[index].id.clone();
+    }
+    candidate.new_problem_id.clone().unwrap_or_else(|| {
+        ProblemId::parse(&format!("P{}", sim.next_id)).expect("minted problem id")
+    })
 }
 
 fn write_outcome(

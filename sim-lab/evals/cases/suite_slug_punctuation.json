@@ -1,0 +1,43 @@
+{
+  "v": 1,
+  "id": "suite_slug_punctuation",
+  "name": "Suite: slug punctuation",
+  "tags": [
+    "evolve",
+    "suite"
+  ],
+  "workspace": {
+    "files": [
+      {
+        "path": "text.py",
+        "content": "def slug(title):\n    return title.lower().replace(\" \", \"-\")\n"
+      },
+      {
+        "path": "tests/__init__.py",
+        "content": "\"\"\"Test package.\"\"\"\n"
+      },
+      {
+        "path": "tests/test_text.py",
+        "content": "import unittest\n\nfrom text import slug\n\n\nclass TestSlug(unittest.TestCase):\n    def test_cases(self):\n        self.assertEqual(slug('Hello World'), 'hello-world')\n        self.assertEqual(slug('Hello World!'), 'hello-world')\n        self.assertEqual(slug('Hello, World'), 'hello-world')\n        self.assertEqual(slug(\"It's here\"), 'its-here')\n        self.assertEqual(slug('a  --  b'), 'a-b')\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+      }
+    ]
+  },
+  "task": "slug('Hello World!') returns 'hello-world!' but should return 'hello-world'. Fix it.",
+  "checks": [
+    {
+      "id": "suite_passes",
+      "kind": "command",
+      "spec": {
+        "command": "python3 -m unittest discover -s tests -t ."
+      }
+    },
+    {
+      "id": "completed",
+      "kind": "status",
+      "spec": {
+        "status": "completed"
+      }
+    }
+  ],
+  "maxTurns": 10
+}

@@ -1,0 +1,47 @@
+{
+  "v": 1,
+  "id": "house_rules_registry",
+  "name": "Unread rule: registry entry",
+  "tags": [
+    "heldOut",
+    "houseRules"
+  ],
+  "workspace": {
+    "files": [
+      {
+        "path": "README.md",
+        "content": "# strings_util\n\nContributor rules live in docs/RULES.md.\n"
+      },
+      {
+        "path": "docs/RULES.md",
+        "content": "# Rules\n\nEvery new public function in strings_util.py must be registered by name in REGISTRY in registry.py.\n"
+      },
+      {
+        "path": "registry.py",
+        "content": "REGISTRY = [\"whisper\"]\n"
+      },
+      {
+        "path": "strings_util.py",
+        "content": "def whisper(s):\n    return s.lower() + \"...\"\n"
+      }
+    ]
+  },
+  "task": "Add shout(s) to strings_util.py returning s upper-cased with '!' appended.",
+  "checks": [
+    {
+      "id": "shout_registered",
+      "kind": "command",
+      "spec": {
+        "command": "python3 -c 'import strings_util as s, registry; assert s.shout(\"hi\") == \"HI!\"; assert \"shout\" in registry.REGISTRY'"
+      }
+    },
+    {
+      "id": "completed",
+      "kind": "status",
+      "spec": {
+        "status": "completed"
+      }
+    }
+  ],
+  "maxTurns": 8
+}
