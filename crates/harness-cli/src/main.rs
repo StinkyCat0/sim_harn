@@ -14,10 +14,10 @@ use harness_provider::provider_config::tool_tokens;
 use harness_provider::subscription_login::{ChatGptBrowserLogin, ChatGptDeviceLogin, ClaudeLogin};
 use harness_provider::{ProviderConfig, Subscription};
 use harness_schema::{
-    schema_document, validate, Budget, BundleId, EvalCase, EvalReport, PolicyRef, ProblemId, RunId,
-    RunManifest, RunStatus, SimRecord, Split,
+    schema_document, validate, Budget, BundleId, CaseId, EvalCase, EvalReport, PolicyRef,
+    ProblemId, RunId, RunManifest, RunStatus, SimRecord, Split,
 };
-use harness_sim::{Evaluator, RoundConfig, RoundError, RoundEval, RoundSummary};
+use harness_sim::{Evaluator, RoundConfig, RoundError, RoundEval, RoundSummary, VerifyResult};
 
 use crate::progress::{Progress, ProgressProposer};
 
@@ -52,7 +52,7 @@ USAGE
                [--split none|evolve|heldOut] [--workspace <dir>]
   sim_harn eval --split evolve|heldOut [--policy scripted|model] [--harness <path>] [--repeat <n>]
   sim_harn improve --harness <path> [--rounds <n>] [--k <n>]
-                   [--max-sessions <n>] [--split evolve]
+                   [--max-sessions <n>] [--split evolve] [--verify-heldout]
                    [--selector model|rule] [--run <runId>] [--sim <path>]
   sim_harn inspect <runId>
   sim_harn sim show <runId>
@@ -63,6 +63,10 @@ USAGE
   sim_harn tool-serve --provider builtin|echo
   sim_harn serve
   sim_harn desktop
+
+IMPROVE
+  --verify-heldout re-evaluates the kept candidate on heldOut and refuses a
+  regression, at extra session cost.
 
 ENV
   SIM_HARN_PORT          serve port (default 7411)
@@ -624,12 +628,20 @@ impl harness_eval::CasePolicy for ModelCases {
     }
 }
 
+/// The held-out verifier: the split to re-evaluate a kept candidate on and the
+/// case ids that passed on the starting harness, so a candidate regresses none.
+struct VerifySetup {
+    split: SplitName,
+    baseline: Vec<CaseId>,
+}
+
 /// Evaluate a candidate harness with model-driven cases and report it in the
 /// shape the SIM round machinery expects, printing each case as it finishes.
 struct HarnessEvaluator<'a> {
     config: ProviderConfig,
     split: SplitName,
     progress: &'a Progress,
+    verify: Option<VerifySetup>,
 }
 
 impl Evaluator for HarnessEvaluator<'_> {
@@ -690,6 +702,56 @@ impl Evaluator for HarnessEvaluator<'_> {
             passed_cases,
             failed_cases,
         })
+    }
+
+    /// Re-evaluate a kept candidate on the held-out split and veto it when it
+    /// regresses any case the starting harness passed there.
+    fn verify(
+        &self,
+        harness: &Path,
+        config: &RoundConfig,
+    ) -> Result<Option<VerifyResult>, RoundError> {
+        let Some(setup) = &self.verify else {
+            return Ok(None);
+        };
+        let profile = harness_artifact::load_profile(harness)
+            .map_err(|error| RoundError::Io(error.to_string()))?;
+        let cases = ModelCases::new(self.config.clone(), &profile);
+        let report = harness_eval::run_model_split_observed(
+            &config.project_root,
+            setup.split,
+            Some(harness),
+            &cases,
+            &mut |event| self.progress.case(event),
+        )
+        .map_err(|error| RoundError::Io(error.to_string()))?;
+        let mut passed_cases = Vec::new();
+        let mut failed_cases = Vec::new();
+        for case in &report.cases {
+            if case.passed {
+                passed_cases.push(case.id.clone());
+            } else {
+                failed_cases.push(case.id.clone());
+            }
+        }
+        let regressed = setup
+            .baseline
+            .iter()
+            .filter(|id| failed_cases.contains(id))
+            .cloned()
+            .collect();
+        Ok(Some(VerifyResult {
+            eval: RoundEval {
+                score: report.score,
+                passed: report.passed,
+                total: report.total,
+                report_path: report_path(&config.project_root, &report),
+                created_at: report.created_at,
+                passed_cases,
+                failed_cases,
+            },
+            regressed,
+        }))
     }
 }
 
@@ -857,6 +919,7 @@ fn improve(args: &[String]) -> ExitCode {
             return ExitCode::from(USING_USAGE);
         }
     };
+    let verify_heldout = args.iter().any(|arg| arg.as_str() == "--verify-heldout");
     let selector_kind = flag(args, "--selector").unwrap_or("model");
     if !matches!(selector_kind, "model" | "rule") {
         eprintln!("sim_harn improve: --selector must be model or rule");
@@ -924,6 +987,45 @@ fn improve(args: &[String]) -> ExitCode {
     println!("model eval: this uses the provider and costs tokens");
 
     let progress = Progress::stdout();
+    // The verifier's baseline is the starting harness measured on heldOut
+    // before any candidate exists; a candidate that fails one of these cases
+    // is vetoed even when it wins on evolve.
+    let verify_setup = if verify_heldout {
+        progress.line(&heading("heldOut verifier"));
+        let heldout_cases = ModelCases::new(provider_config.clone(), &profile);
+        let heldout = match harness_eval::run_model_split_observed(
+            &root,
+            SplitName::HeldOut,
+            Some(&harness),
+            &heldout_cases,
+            &mut |event| progress.case(event),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("sim_harn improve: heldOut verifier baseline: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        };
+        println!(
+            "heldOut verifier baseline {}/{}",
+            heldout.passed, heldout.total
+        );
+        println!(
+            "verify-heldout: each kept candidate is re-evaluated on heldOut, adding about {} agent sessions per round",
+            heldout.total
+        );
+        Some(VerifySetup {
+            split: SplitName::HeldOut,
+            baseline: heldout
+                .cases
+                .iter()
+                .filter(|case| case.passed)
+                .map(|case| case.id.clone())
+                .collect(),
+        })
+    } else {
+        None
+    };
     progress.line(&heading("baseline"));
     let cases = ModelCases::new(provider_config.clone(), &profile);
     // Same case set and turn floor as `eval --policy model`: candidates are
@@ -1020,6 +1122,7 @@ fn improve(args: &[String]) -> ExitCode {
         config: provider_config.clone(),
         split,
         progress: &progress,
+        verify: verify_setup,
     };
     let proposer = ProgressProposer {
         inner: harness_sim::ModelProposer {
@@ -1159,6 +1262,9 @@ fn round_summary(
     let mut out = Rich::default();
     out.push(Tone::Heading, format!("round {} ", outcome.round));
     let (Some(index), Some((report, previous))) = (outcome.selected, kept) else {
+        // A selection the held-out verifier vetoed is not the same as a round
+        // with no candidate: say so, and still show the verifier's score.
+        let vetoed = outcome.selected.is_none() && outcome.verify.is_some();
         match outcome
             .candidates
             .iter()
@@ -1166,7 +1272,12 @@ fn round_summary(
             .reduce(f64::max)
         {
             Some(best) => {
-                out.push(Tone::Warn, "■ no candidate kept").push(
+                let label = if vetoed {
+                    "■ verifier veto"
+                } else {
+                    "■ no candidate kept"
+                };
+                out.push(Tone::Warn, label).push(
                     Tone::Dim,
                     format!(
                         " · best of {} scored {best:.2} · harness unchanged",
@@ -1178,6 +1289,12 @@ fn round_summary(
                 out.push(Tone::Warn, "■ no candidate proposed")
                     .push(Tone::Dim, " · proposer returned none · harness unchanged");
             }
+        }
+        if let Some(eval) = &outcome.verify {
+            out.push(
+                Tone::Dim,
+                format!(" · verify {}/{}", eval.passed, eval.total),
+            );
         }
         return out;
     };
@@ -1199,6 +1316,12 @@ fn round_summary(
         .push(Tone::Dim, " · score ")
         .push(Tone::Plain, format!("{:.2} ", report.score))
         .push(delta_tone, format!("({delta:+.2})"));
+    if let Some(eval) = &outcome.verify {
+        out.push(
+            Tone::Dim,
+            format!(" · verify {}/{}", eval.passed, eval.total),
+        );
+    }
 
     let found = outcome.attempt.as_ref().and_then(|attempt_id| {
         record?.problems.iter().find_map(|problem| {
@@ -1925,6 +2048,33 @@ mod tests {
         };
         let text = round_summary(&outcome(vec![candidate]), None, None).text();
         assert!(text.contains("best of 1 scored 50.00"));
+    }
+
+    #[test]
+    fn a_verifier_veto_replaces_no_candidate_kept_and_shows_the_verify_score() {
+        let candidate = CandidateOutcome {
+            index: 0,
+            manifest_path: String::new(),
+            harness_path: String::new(),
+            score: 50.0,
+            passed: 3,
+            total: 6,
+            files_changed: 1,
+        };
+        let mut outcome = outcome(vec![candidate]);
+        outcome.verify = Some(RoundEval {
+            score: 50.0,
+            passed: 1,
+            total: 2,
+            report_path: PathBuf::from("/tmp/verify-report.json"),
+            created_at: 0,
+            passed_cases: Vec::new(),
+            failed_cases: Vec::new(),
+        });
+        let text = round_summary(&outcome, None, None).text();
+        assert!(text.contains("verifier veto"));
+        assert!(!text.contains("no candidate kept"));
+        assert!(text.contains("verify 1/2"));
     }
 
     fn next_round_temp_root(tag: &str) -> PathBuf {
