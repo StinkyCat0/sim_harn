@@ -14,6 +14,7 @@ use harness_loop::{
     run_loop, ModelPolicy, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy,
     StepObserver, StepRecord,
 };
+use harness_provider::provider_config::tool_tokens;
 use harness_provider::{resolve, ProviderKind};
 use harness_sandbox::{Config as SandboxConfig, Sandbox};
 use harness_schema::{schema_document, validate, PolicyRef, Provenance, RunId, RunManifest, Split};
@@ -229,6 +230,9 @@ pub fn chat_once_with(
             provider: "scripted".into(),
             model: "scripted".into(),
         });
+    let fitted = provider
+        .as_ref()
+        .map(|config| config.fit(profile.context_budget_tokens, tool_tokens(&profile.tools)));
 
     let run_id = new_run_id();
     let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
@@ -266,17 +270,33 @@ pub fn chat_once_with(
     .map_err(|error| ChatError::Io(error.to_string()))?;
     ctx.history = chat_session.events.clone();
     // The bundle sets the harness's context ceiling; a model session is also
-    // held to the model's own window, with its reply ceiling kept free.
-    let (budget_tokens, reserve_tokens) = match &provider {
-        Some(config) => config.fit_window(profile.context_budget_tokens),
-        None => (profile.context_budget_tokens, profile.reserve_tokens),
-    };
+    // held to the model's own window, with its reply ceiling kept free and the
+    // tool schemas subtracted from the prompt budget.
     let defaults = Config::default();
+    // `budget_tokens` includes the reply; the planner's effective prompt is
+    // the window minus the reply and the tool-schema cost.
+    let (budget_tokens, reserve_tokens, max_tool_tokens) = match fitted {
+        Some(fitted) => (
+            fitted.prompt.saturating_add(fitted.reply),
+            fitted.reply,
+            (fitted.prompt / 8).max(512),
+        ),
+        None => {
+            let prompt = profile
+                .context_budget_tokens
+                .saturating_sub(profile.reserve_tokens);
+            (
+                profile.context_budget_tokens,
+                profile.reserve_tokens,
+                (prompt / 16).max(defaults.max_tool_tokens),
+            )
+        }
+    };
     ctx.config = Config {
         system_prompt: profile.system_prompt.clone(),
         budget_tokens,
         reserve_tokens,
-        max_tool_tokens: ((budget_tokens - reserve_tokens) / 16).max(defaults.max_tool_tokens),
+        max_tool_tokens,
         ..defaults
     };
     ctx.budget = profile.budget.clone();
@@ -319,7 +339,12 @@ pub fn chat_once_with(
     write_manifest(&run_dir, &manifest)?;
 
     let mut policy: Box<dyn Policy> = match provider {
-        Some(config) => Box::new(ModelPolicy::new(config)),
+        Some(mut config) => {
+            if let Some(fitted) = fitted {
+                config.max_tokens = fitted.reply;
+            }
+            Box::new(ModelPolicy::new(config))
+        }
         None => Box::new(
             ScriptedPolicy::new(vec![
                 PolicyAction::Call {

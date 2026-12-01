@@ -10,6 +10,7 @@ use std::sync::Arc;
 use harness_core::{Clock, Config, StatePaths, SystemClock};
 use harness_eval::SplitName;
 use harness_loop::RunContext;
+use harness_provider::provider_config::tool_tokens;
 use harness_provider::subscription_login::{ChatGptBrowserLogin, ChatGptDeviceLogin, ClaudeLogin};
 use harness_provider::{ProviderConfig, Subscription};
 use harness_schema::{
@@ -275,16 +276,35 @@ fn run(args: &[String]) -> ExitCode {
         }
     };
     // The bundle sets the harness's context ceiling; a model run is also held
-    // to the model's own window, with its reply ceiling kept free.
-    let (budget_tokens, reserve_tokens) = match &model_config {
-        Some(config) => config.fit_window(profile.context_budget_tokens),
-        None => (profile.context_budget_tokens, profile.reserve_tokens),
+    // to the model's own window, with its reply ceiling kept free and the
+    // tool schemas subtracted from the prompt budget.
+    let fitted = model_config
+        .as_ref()
+        .map(|config| config.fit(profile.context_budget_tokens, tool_tokens(&profile.tools)));
+    // `budget_tokens` includes the reply; the planner's effective prompt is
+    // the window minus the reply and the tool-schema cost.
+    let (budget_tokens, reserve_tokens, max_tool_tokens) = match fitted {
+        Some(fitted) => (
+            fitted.prompt.saturating_add(fitted.reply),
+            fitted.reply,
+            (fitted.prompt / 8).max(512),
+        ),
+        None => {
+            let prompt = profile
+                .context_budget_tokens
+                .saturating_sub(profile.reserve_tokens);
+            (
+                profile.context_budget_tokens,
+                profile.reserve_tokens,
+                (prompt / 16).max(2000),
+            )
+        }
     };
     ctx.config = Config {
         system_prompt: profile.system_prompt.clone(),
         budget_tokens,
         reserve_tokens,
-        max_tool_tokens: ((budget_tokens - reserve_tokens) / 16).max(2000),
+        max_tool_tokens,
         summarize_batch: 6,
         summary_max_tokens: 300,
         keep_recent: 6,
@@ -333,7 +353,12 @@ fn run(args: &[String]) -> ExitCode {
     }
 
     let mut policy: Box<dyn harness_loop::Policy> = match model_config {
-        Some(config) => Box::new(harness_loop::ModelPolicy::new(config)),
+        Some(mut config) => {
+            if let Some(fitted) = fitted {
+                config.max_tokens = fitted.reply;
+            }
+            Box::new(harness_loop::ModelPolicy::new(config))
+        }
         None => Box::new(
             harness_loop::ScriptedPolicy::new(vec![
                 harness_loop::PolicyAction::Call {
@@ -423,12 +448,16 @@ fn eval(args: &[String]) -> ExitCode {
         None if policy_kind == "model" => Some(root.join("harness").join("coding-default")),
         None => None,
     };
-    if let Some(harness) = &harness {
-        if let Err(error) = harness_artifact::load_profile(harness) {
-            eprintln!("sim_harn eval: {error}");
-            return ExitCode::from(RUN_FAILED);
-        }
-    }
+    let harness_profile = match &harness {
+        Some(path) => match harness_artifact::load_profile(path) {
+            Ok(profile) => Some(profile),
+            Err(error) => {
+                eprintln!("sim_harn eval: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        },
+        None => None,
+    };
     let policy: Box<dyn harness_eval::CasePolicy> = if policy_kind == "model" {
         let Some(resolved) = harness_provider::resolve() else {
             eprintln!(
@@ -436,10 +465,12 @@ fn eval(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(RUN_FAILED);
         };
+        let Some(profile) = harness_profile.as_ref() else {
+            eprintln!("sim_harn eval: a model run needs a harness bundle");
+            return ExitCode::from(RUN_FAILED);
+        };
         println!("model eval: this uses the provider and costs tokens");
-        Box::new(ModelCases {
-            config: resolved.config,
-        })
+        Box::new(ModelCases::new(resolved.config, profile))
     } else {
         Box::new(harness_eval::ScriptedCases)
     };
@@ -558,14 +589,38 @@ fn report_path(root: &Path, report: &EvalReport) -> PathBuf {
 }
 
 /// The real model case policy: every eval case runs through the provider with
-/// the same harness bundle, rather than a scripted transcript.
+/// the same harness bundle, rather than a scripted transcript. The provider
+/// config is clamped once to the window fitted against that bundle's ceiling
+/// and tool catalog, so requests send `max_tokens = fitted.reply`.
 struct ModelCases {
     config: ProviderConfig,
+    budget: harness_eval::case_runner::CaseBudget,
+    label: PolicyRef,
+}
+
+impl ModelCases {
+    fn new(mut config: ProviderConfig, profile: &harness_artifact::ExecutionProfile) -> Self {
+        let fitted = config.fit(profile.context_budget_tokens, tool_tokens(&profile.tools));
+        let label = policy_label(config.kind, &config.model);
+        config.max_tokens = fitted.reply;
+        Self {
+            label,
+            config,
+            budget: harness_eval::case_runner::CaseBudget {
+                prompt: fitted.prompt,
+                reply: fitted.reply,
+            },
+        }
+    }
 }
 
 impl harness_eval::CasePolicy for ModelCases {
-    fn for_case(&self, _case: &EvalCase) -> Box<dyn harness_loop::Policy> {
-        Box::new(harness_loop::ModelPolicy::new(self.config.clone()))
+    fn for_case(&self, _case: &EvalCase) -> harness_eval::case_runner::CaseRun {
+        harness_eval::case_runner::CaseRun {
+            policy: Box::new(harness_loop::ModelPolicy::new(self.config.clone())),
+            budget: Some(self.budget),
+            label: self.label.clone(),
+        }
     }
 }
 
@@ -589,13 +644,14 @@ impl Evaluator for HarnessEvaluator<'_> {
         let mut title = Rich::default();
         title.push(Tone::Accent, format!("  candidate #{candidate}"));
         self.progress.line(&title);
+        let profile = harness_artifact::load_profile(harness)
+            .map_err(|error| RoundError::Io(error.to_string()))?;
+        let cases = ModelCases::new(self.config.clone(), &profile);
         let report = harness_eval::run_model_split_observed(
             &config.project_root,
             self.split,
             Some(harness),
-            &ModelCases {
-                config: self.config.clone(),
-            },
+            &cases,
             &mut |event| self.progress.case(event),
         )
         .map_err(|error| RoundError::Io(error.to_string()))?;
@@ -830,9 +886,7 @@ fn improve(args: &[String]) -> ExitCode {
 
     let progress = Progress::stdout();
     progress.line(&heading("baseline"));
-    let cases = ModelCases {
-        config: provider_config.clone(),
-    };
+    let cases = ModelCases::new(provider_config.clone(), &profile);
     // Same case set and turn floor as `eval --policy model`: candidates are
     // scored on coding quality, not on the scripted mechanics cases.
     let baseline = match harness_eval::run_model_split_observed(
@@ -885,18 +939,24 @@ fn improve(args: &[String]) -> ExitCode {
     }
 
     let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
-    // Resuming a run rewrites its manifest; keep the lineage the first write
-    // recorded rather than orphaning the run from its parent.
-    let parent_run_id = std::fs::read_to_string(run_dir.join("manifest.json"))
+    // Resuming a run rewrites its manifest; keep the lineage and target domain
+    // the first write recorded rather than orphaning the run from its parent.
+    let existing_manifest = std::fs::read_to_string(run_dir.join("manifest.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<RunManifest>(&text).ok())
-        .and_then(|manifest| manifest.parent_run_id);
+        .and_then(|text| serde_json::from_str::<RunManifest>(&text).ok());
+    let parent_run_id = existing_manifest
+        .as_ref()
+        .and_then(|manifest| manifest.parent_run_id.clone());
+    let domain = existing_manifest
+        .as_ref()
+        .map(|manifest| manifest.domain.clone())
+        .unwrap_or_else(|| bundle.domain.clone());
     let manifest = RunManifest {
         v: 1,
         run_id: run_id.clone(),
         created_at: now_ms(),
         task: format!("improve harness {}", profile.bundle_id),
-        domain: bundle.domain.clone(),
+        domain: domain.clone(),
         benchmark: "local_coding_v1".into(),
         split: split.as_schema(),
         policy: label.clone(),
@@ -945,7 +1005,7 @@ fn improve(args: &[String]) -> ExitCode {
             round,
             base_harness: base_harness.clone(),
             sim_path: sim_path.clone(),
-            domain: bundle.domain.clone(),
+            domain: domain.clone(),
             benchmark: "local_coding_v1".into(),
             policy: label.clone(),
             feedback: feedback.clone(),
