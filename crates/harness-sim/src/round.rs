@@ -152,13 +152,24 @@ pub fn run_round(
         .join(config.run_id.to_string());
     let round_dir = run_dir.join("rounds").join(config.round.to_string());
     let candidates_dir = round_dir.join("candidates");
-    std::fs::create_dir_all(&candidates_dir).map_err(|error| RoundError::Io(error.to_string()))?;
 
     let mut sim = if config.sim_path.exists() {
         record_io::load(&config.sim_path).map_err(|error| RoundError::Record(error.to_string()))?
     } else {
         SimRecord::empty()
     };
+    if sim
+        .problems
+        .iter()
+        .flat_map(|problem| &problem.attempts)
+        .any(|attempt| attempt.domain == "interactive")
+    {
+        return Err(RoundError::Record(
+            "this is a chat session ledger (domain interactive); harness rounds need a coding ledger"
+                .into(),
+        ));
+    }
+    std::fs::create_dir_all(&candidates_dir).map_err(|error| RoundError::Io(error.to_string()))?;
 
     let propose_context = ProposeContext {
         harness: &config.base_harness,

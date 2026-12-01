@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use harness_schema::{BundleId, CaseId, FileEdit, HarnessDigest, PolicyRef, ProblemId, RunId};
+use harness_schema::{
+    Attempt, AttemptId, BundleId, CaseId, FileEdit, HarnessDigest, PolicyRef, Problem, ProblemId,
+    Provenance, RunId, SimRecord,
+};
 
 use crate::continue_run::continue_run;
 use crate::proposer::{Candidate, Feedback};
@@ -276,5 +279,78 @@ fn a_candidate_that_regresses_a_passing_case_is_not_kept() {
     assert!(!outcome.sim_changed);
     assert!(outcome.attempt.is_none());
     assert!(!sim_path.exists(), "a rejected pick must not write the SIM");
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn a_chat_session_ledger_is_refused_before_candidate_work() {
+    let project = temp_project("chat-ledger");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+
+    let run_id = RunId::parse("run-1700000000000-a1b2c3").unwrap();
+    let record = SimRecord {
+        v: 1,
+        next_id: 2,
+        carried_from: None,
+        aliases: Default::default(),
+        problems: vec![Problem {
+            id: ProblemId::parse("P1").unwrap(),
+            name: "a chat turn".into(),
+            opened_round: 1,
+            attempts: vec![Attempt {
+                attempt_id: AttemptId::parse("P1:a1").unwrap(),
+                round: 1,
+                sample: 0,
+                accepted: true,
+                backfilled: false,
+                what: "answered in chat".into(),
+                files: Vec::new(),
+                predicted: Vec::new(),
+                fixed: Vec::new(),
+                missed: Vec::new(),
+                passed: 1,
+                total: 1,
+                domain: "interactive".into(),
+                provenance: Provenance {
+                    run_id: run_id.clone(),
+                    domain: "interactive".into(),
+                    benchmark: "chat".into(),
+                    policy: PolicyRef {
+                        provider: "scripted".into(),
+                        model: "scripted".into(),
+                    },
+                    harness_digest: HarnessDigest::parse(&format!("sha256:{}", "a".repeat(64)))
+                        .unwrap(),
+                    round: 1,
+                },
+            }],
+        }],
+    };
+    crate::record_io::save_atomic(&sim_path, &record).unwrap();
+
+    let evaluator = FixedEvaluator {
+        observed: Arc::new(AtomicI64::new(0)),
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let err = run_round(
+        &cfg,
+        &ScriptedProposer::new(vec![candidate("premature completion", None)]),
+        &RuleSelector,
+        &evaluator,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RoundError::Record(message) if message.contains("chat session ledger")));
+
+    let round_dir = project
+        .join(".sim_harn/runs")
+        .join(run_id.to_string())
+        .join("rounds/1");
+    assert!(
+        !round_dir.exists(),
+        "the chat ledger must be refused before candidate work"
+    );
     std::fs::remove_dir_all(project).unwrap();
 }
