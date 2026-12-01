@@ -62,6 +62,24 @@ pub struct ProviderConfig {
     pub context_window: u32,
 }
 
+/// A window fitted to a model: the window actually used, the prompt budget left
+/// after the reply and tool schemas, and the reply ceiling sent per request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FittedWindow {
+    pub window: u32,
+    pub prompt: u32,
+    pub reply: u32,
+}
+
+/// Serialized tool-schema cost in tokens, estimated at four bytes per token.
+/// Callers subtract this from the fitted window before budgeting a prompt.
+pub fn tool_tokens(tools: &[harness_schema::ToolDescriptor]) -> u32 {
+    let bytes = serde_json::to_vec(tools)
+        .map(|encoded| encoded.len())
+        .unwrap_or(0);
+    u32::try_from(bytes / 4).unwrap_or(u32::MAX)
+}
+
 /// Redacted so a stray `{config:?}` can never publish a key.
 impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,6 +153,28 @@ impl ProviderConfig {
     pub fn fit_window(&self, ceiling: u32) -> (u32, u32) {
         let window = ceiling.min(self.context_window);
         (window, self.max_tokens.min(window / 2))
+    }
+
+    /// Window, prompt budget, and the reply ceiling actually sent.
+    /// `tool_tokens` is the serialized tool-schema cost.
+    ///
+    /// The reply never exceeds half the window, and its ceiling also leaves
+    /// room for the tool schemas. A window too small for both shrinks the
+    /// reply to a quarter of the window rather than squeezing the prompt to
+    /// nothing.
+    pub fn fit(&self, ceiling: u32, tool_tokens: u32) -> FittedWindow {
+        let window = ceiling.min(self.context_window).max(1);
+        let mut reply = self.max_tokens.min(window / 2);
+        let mut prompt = window.saturating_sub(reply).saturating_sub(tool_tokens);
+        if prompt < 256 {
+            reply = reply.min(window / 4);
+            prompt = window.saturating_sub(reply).saturating_sub(tool_tokens);
+        }
+        FittedWindow {
+            window,
+            prompt,
+            reply,
+        }
     }
 
     /// The serializable/UI-visible projection. Deliberately has no key field.
@@ -415,6 +455,35 @@ mod tests {
         assert_eq!(config.fit_window(u32::MAX), (128_000, 8192));
         // A smaller harness ceiling wins, and the reply never takes over half.
         assert_eq!(config.fit_window(8192), (8192, 4096));
+    }
+
+    #[test]
+    fn fit_keeps_the_configured_reply_on_a_large_window() {
+        let config = ProviderConfig::from_preset("deepseek").unwrap();
+        let fitted = config.fit(u32::MAX, 0);
+        assert_eq!(fitted.window, config.context_window);
+        assert_eq!(fitted.reply, config.max_tokens);
+        assert_eq!(fitted.prompt, config.context_window - config.max_tokens);
+    }
+
+    #[test]
+    fn fit_subtracts_the_tool_schema_cost_from_the_prompt() {
+        let config = ProviderConfig::from_preset("deepseek").unwrap();
+        let bare = config.fit(u32::MAX, 0);
+        let with_tools = config.fit(u32::MAX, 2_000);
+        assert_eq!(with_tools.reply, bare.reply);
+        assert_eq!(with_tools.prompt, bare.prompt - 2_000);
+    }
+
+    #[test]
+    fn fit_shrinks_the_reply_when_the_window_is_tiny() {
+        let mut config = ProviderConfig::from_preset("deepseek").unwrap();
+        config.max_tokens = 8192;
+        let fitted = config.fit(512, 100);
+        assert_eq!(fitted.window, 512);
+        assert_eq!(fitted.reply, 128);
+        assert_eq!(fitted.prompt, 284);
+        assert!(fitted.prompt > 0);
     }
 
     #[test]

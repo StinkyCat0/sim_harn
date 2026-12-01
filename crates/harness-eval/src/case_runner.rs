@@ -19,8 +19,47 @@ pub struct CaseOutcome {
     pub report: RunReport,
 }
 
+/// The prompt/reply budget a model-backed policy has already fitted to its
+/// provider window (the harness profile's ceiling minus the tool-schema cost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaseBudget {
+    pub prompt: u32,
+    pub reply: u32,
+}
+
+/// One case's policy, the manifest label it runs under, and — for a model —
+/// the budget already fitted to its window. A scripted case carries none, so
+/// the harness profile's own numbers stay in force.
+pub struct CaseRun {
+    pub policy: Box<dyn Policy>,
+    pub budget: Option<CaseBudget>,
+    pub label: PolicyRef,
+}
+
+impl CaseRun {
+    /// A scripted case: no model window to fit, and the scripted label.
+    pub fn scripted(policy: Box<dyn Policy>) -> Self {
+        Self {
+            policy,
+            budget: None,
+            label: PolicyRef {
+                provider: "scripted".into(),
+                model: "scripted".into(),
+            },
+        }
+    }
+}
+
+/// A bare policy is a scripted case; callers that already fitted a model use
+/// `CaseRun` directly.
+impl From<Box<dyn Policy>> for CaseRun {
+    fn from(policy: Box<dyn Policy>) -> Self {
+        Self::scripted(policy)
+    }
+}
+
 pub trait CasePolicy {
-    fn for_case(&self, case: &EvalCase) -> Box<dyn Policy>;
+    fn for_case(&self, case: &EvalCase) -> CaseRun;
 }
 
 /// The deterministic suite: one script per case id. No model, clock, or
@@ -28,13 +67,13 @@ pub trait CasePolicy {
 pub struct ScriptedCases;
 
 impl CasePolicy for ScriptedCases {
-    fn for_case(&self, case: &EvalCase) -> Box<dyn Policy> {
+    fn for_case(&self, case: &EvalCase) -> CaseRun {
         let steps = scripted_for(case.id.as_str()).unwrap_or_else(|| {
             vec![PolicyAction::Stop {
                 reason: format!("no script for case `{}`", case.id),
             }]
         });
-        Box::new(ScriptedPolicy::new(steps))
+        CaseRun::scripted(Box::new(ScriptedPolicy::new(steps)))
     }
 }
 
@@ -125,19 +164,33 @@ pub fn run_case(
     index: u64,
     policy: Box<dyn Policy>,
 ) -> std::io::Result<CaseOutcome> {
-    run_case_with_harness(project_root, case, run_id, index, None, policy)
+    run_case_with_harness(
+        project_root,
+        case,
+        run_id,
+        index,
+        None,
+        CaseRun::scripted(policy),
+    )
 }
 
 /// Same as `run_case`, but optionally executes the case through a harness
 /// bundle: its prompt policy, tool catalog, middleware verdicts, and budget.
+/// A model-backed `CaseRun` replaces the bundle's prompt/reply budget with the
+/// window it fitted and labels the run with its real provider/model.
 pub fn run_case_with_harness(
     project_root: &Path,
     case: &EvalCase,
     run_id: &RunId,
     index: u64,
     harness: Option<&Path>,
-    policy: Box<dyn Policy>,
+    run: impl Into<CaseRun>,
 ) -> std::io::Result<CaseOutcome> {
+    let CaseRun {
+        mut policy,
+        budget,
+        label,
+    } = run.into();
     let started = Instant::now();
     let profile = match harness {
         Some(root) => Some(harness_artifact::load_profile(root).map_err(|error| {
@@ -169,18 +222,21 @@ pub fn run_case_with_harness(
         sandbox.clone(),
         Arc::new(SystemClock),
         &run_dir,
-        PolicyRef {
-            provider: "scripted".into(),
-            model: "scripted".into(),
-        },
+        label,
     )?;
 
     match &profile {
         Some(profile) => {
+            // `budget_tokens` includes the reply, so adding it back leaves the
+            // planner's effective prompt at exactly `fitted.prompt`.
+            let (budget_tokens, reserve_tokens) = match budget {
+                Some(fitted) => (fitted.prompt.saturating_add(fitted.reply), fitted.reply),
+                None => (profile.context_budget_tokens, profile.reserve_tokens),
+            };
             ctx.config = Config {
                 system_prompt: profile.system_prompt.clone(),
-                budget_tokens: profile.context_budget_tokens,
-                reserve_tokens: profile.reserve_tokens,
+                budget_tokens,
+                reserve_tokens,
                 ..Config::default()
             };
             ctx.budget = profile.budget.clone();
@@ -197,10 +253,14 @@ pub fn run_case_with_harness(
             ctx.guard.soft_guard = profile.soft_guard;
         }
         None => {
+            let (budget_tokens, reserve_tokens) = match budget {
+                Some(fitted) => (fitted.prompt.saturating_add(fitted.reply), fitted.reply),
+                None => (4096, 256),
+            };
             ctx.config = Config {
                 system_prompt: "You are a coding agent inside a disposable workspace. Read before editing, use the narrowest tool that fits, and never claim a result you did not observe.".into(),
-                budget_tokens: 4096,
-                reserve_tokens: 256,
+                budget_tokens,
+                reserve_tokens,
                 max_tool_tokens: 1200,
                 summarize_batch: 6,
                 summary_max_tokens: 220,
@@ -224,7 +284,6 @@ pub fn run_case_with_harness(
         Some(profile) => profile.task_prompt(&case.task),
         None => case.task.clone(),
     };
-    let mut policy = policy;
     let report = run_loop(&prompt, &mut ctx, policy.as_mut());
     let checks = check::evaluate(case, &report, fixture.path(), &sandbox);
     let passed = checks.iter().all(|check| check.passed);
