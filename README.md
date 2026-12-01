@@ -123,7 +123,7 @@ before it is written. A trace that cannot satisfy the schema is not written.
 | `sim_harn init [--id <bundleId>] [--domain <domain>]` | writes `harness/<id>/{harness.json,prompts/system.md,prompts/task.md}` and prints the digest |
 | `sim_harn chat [--harness <name>] [--session <id>]` | interactive coding agent: tools, multi-turn session, trace, session SIM |
 | `sim_harn run --task <text> --harness <path> [--policy scripted\|model] [--split none\|evolve\|heldOut] [--workspace <dir>] [--max-turns N]` | writes `manifest.json`, `trace.jsonl`, `report.json`, and an empty per-run SIM ledger; adopts the bundle's prompt, tools, budget, and guard policy |
-| `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve\|heldOut] [--selector model\|rule] [--allow-unsafe]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies. Each round prints the kept candidate's score change, the SIM problem and rationale, the harness files it edited, and which predicted fixes held or missed |
+| `sim_harn improve --harness <path> [--rounds N] [--k K] [--split evolve] [--selector model\|rule] [--max-sessions N]` | harness RSI: propose, apply, validate, evaluate, select, record; candidates stay scoped to their own copies. Each round prints the kept candidate's score change, the SIM problem and rationale, the harness files it edited, and which predicted fixes held or missed. `heldOut` is refused: it is the verifier, not the optimize split |
 | `sim_harn eval --split evolve\|heldOut [--policy scripted\|model] [--harness <path>] [--repeat N]` | runs a split and writes an eval report per run plus an index line. Scripted by default; `--policy model` runs the coding-quality cases (mechanics cases stay scripted) through the provider with `--harness` (default `harness/coding-default`); `--repeat` runs the split N times and prints per-case pass counts and failing check ids |
 | `sim_harn inspect <runId>` | prints the manifest and the last 10 trace records |
 | `sim_harn sim show <runId>` | prints problems, attempts, aliases, and `carriedFrom` |
@@ -311,13 +311,14 @@ port instead.
 
 ## Desktop and inspector UI
 
-The native window is the desktop build: one process, four tabs (Chat, Runs,
-SIM, Provider), GTK3 over hand-written FFI, no Electron or browser dependency.
-It needs GTK3 at build time and a display at run time. The Chat tab runs the
-same full loop and has Send/Stop with a live status line for thinking, tool
-steps, completion, and errors. A Sessions tab lists stored transcripts and
-resumes one by id; an Approve prefix field records a session grant after a
-turn reports an approval requirement.
+The native window is the desktop build: one process, five tabs (Chat, Runs,
+Sessions, SIM, Provider), GTK3 over hand-written FFI, no Electron or browser
+dependency. It needs GTK3 at build time and a display at run time. The Chat tab
+runs the same full loop and has Send/Stop with a live status line for thinking,
+tool steps, completion, and errors; replies render Markdown (headings, bold,
+italic, inline and fenced code) and the transcript follows new output. A
+Sessions tab lists stored transcripts and resumes one by id; an Approve prefix
+field records a session grant after a turn reports an approval requirement.
 
 `sim_harn serve` embeds the static UI and serves `127.0.0.1:7411`. The web UI
 adds the inspector tabs: Runs, Evals, SIM, Sandbox, and Provider.
