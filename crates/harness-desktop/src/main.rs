@@ -249,12 +249,8 @@ struct App {
     activity_text: String,
     split_open: bool,
     split_position: i32,
-    rail: *mut c_void,
     rail_list: *mut c_void,
     rail_cards: Vec<*mut c_void>,
-    rail_collapse_button: *mut c_void,
-    chat_rail_button: *mut c_void,
-    rail_open: bool,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -328,12 +324,8 @@ impl App {
             activity_text: String::new(),
             split_open: false,
             split_position: 0,
-            rail: std::ptr::null_mut(),
             rail_list: std::ptr::null_mut(),
             rail_cards: Vec::new(),
-            rail_collapse_button: std::ptr::null_mut(),
-            chat_rail_button: std::ptr::null_mut(),
-            rail_open: true,
         }
     }
 
@@ -1067,36 +1059,6 @@ unsafe fn rebuild_rail(app: &mut App, data: *mut c_void) {
     }
 }
 
-unsafe fn set_rail(app: &mut App) {
-    if app.rail.is_null() {
-        return;
-    }
-    if app.rail_open {
-        gtk_widget_set_no_show_all(app.rail, 0);
-        gtk_widget_show_all(app.rail);
-    } else {
-        gtk_widget_set_no_show_all(app.rail, 1);
-        gtk_widget_set_visible(app.rail, 0);
-    }
-}
-
-unsafe extern "C" fn on_toggle_rail(_button: *mut c_void, data: *mut c_void) {
-    let app = app_mut(data);
-    app.rail_open = !app.rail_open;
-    let state_label = if app.rail_open {
-        "Sessions ◂"
-    } else {
-        "Sessions ▸"
-    };
-    if !app.chat_rail_button.is_null() {
-        gtk_button_set_label(app.chat_rail_button, cstring(state_label).as_ptr());
-    }
-    if !app.rail_collapse_button.is_null() {
-        gtk_button_set_label(app.rail_collapse_button, cstring("◂").as_ptr());
-    }
-    set_rail(app);
-}
-
 unsafe extern "C" fn on_rail_refresh(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     rebuild_rail(app, data);
@@ -1710,7 +1672,8 @@ label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
 label#subtitle { color: rgba(148, 163, 184, 0.85); font-size: 12px; }
 label#status { color: rgba(148, 163, 184, 0.9); font-family: monospace; font-size: 12px; }
 box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
-box#rail { background-color: #05070a; background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(3, 5, 8, 0.99)); border: 1px solid rgba(148, 163, 184, 0.10); border-radius: 5px; padding: 0; }
+box#rail { background-color: #05070a; background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(3, 5, 8, 0.99)); border: 1px solid rgba(148, 163, 184, 0.06); border-radius: 5px; padding: 0; }
+scrolledwindow#rail-frame { border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 3px; background-color: transparent; }
 box#rail-head { padding: 8px; }
 label#rail-title { font-weight: 800; font-size: 13px; color: #e2e8f0; }
 box#session-card { background-color: rgba(6, 8, 12, 0.94); border: none; border-bottom: 1px solid rgba(148, 163, 184, 0.10); border-radius: 3px; padding: 9px 10px; }
@@ -1761,15 +1724,15 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(brand, split_button, 0, 0, 0);
     gtk_box_pack_start(shell, brand, 0, 0, 0);
 
+    // Body: docked session rail on the left, notebook + Activity pane right.
+    let body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    margins(body, 12);
+    gtk_box_pack_start(shell, body, 1, 1, 0);
+    gtk_container_add(window, shell);
+
     let paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     let notebook = gtk_notebook_new();
     gtk_paned_pack1(paned, notebook, 1, 0);
-    gtk_box_pack_start(shell, paned, 1, 1, 0);
-    gtk_container_add(window, shell);
-
-    // Chat ---------------------------------------------------------------
-    let chat_split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    margins(chat_split, 16);
 
     // Persistent session rail on the left: header controls plus glass cards.
     let rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1779,11 +1742,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let rail_title = gtk_label_new(cstring("Sessions").as_ptr());
     style_widget(rail_title, "rail-title");
     let rail_refresh = gtk_button_new_with_label(cstring("Refresh").as_ptr());
-    let rail_collapse = gtk_button_new_with_label(cstring("◂").as_ptr());
-    style_widget(rail_collapse, "disclosure");
     gtk_box_pack_start(rail_header, rail_title, 1, 1, 0);
     gtk_box_pack_start(rail_header, rail_refresh, 0, 0, 0);
-    gtk_box_pack_start(rail_header, rail_collapse, 0, 0, 0);
     let rail_head = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     style_widget(rail_head, "rail-head");
     gtk_box_pack_start(rail_head, rail_header, 0, 0, 0);
@@ -1792,19 +1752,22 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(rail, rail_head, 0, 0, 0);
     let rail_scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
     gtk_scrolled_window_set_policy(rail_scroll, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_name(rail_scroll, cstring("rail-frame").as_ptr());
     let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
-    gtk_box_pack_start(chat_split, rail, 0, 0, 0);
+    gtk_box_pack_start(body, rail, 0, 1, 0);
 
-    // Transcript column beside the rail.
+    gtk_box_pack_start(body, paned, 1, 1, 0);
+
+    // Chat tab: just the transcript column; the rail lives outside the tabs.
     let chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(chat_page, 8);
     let (chat_scroll, chat_view, chat_buffer) = chat_text_area();
     gtk_box_pack_start(chat_page, chat_scroll, 1, 1, 0);
 
     let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let chat_entry = gtk_entry_new();
-    let chat_rail = gtk_button_new_with_label(cstring("Sessions ◂").as_ptr());
     let chat_new = gtk_button_new_with_label(cstring("New").as_ptr());
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
     let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
@@ -1812,7 +1775,6 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let approval_entry = gtk_entry_new();
     let chat_approve = gtk_button_new_with_label(cstring("Approve").as_ptr());
     gtk_box_pack_start(chat_row, chat_entry, 1, 1, 0);
-    gtk_box_pack_start(chat_row, chat_rail, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_new, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_send, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_stop, 0, 0, 0);
@@ -1826,8 +1788,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_status = gtk_label_new(cstring("ready").as_ptr());
     style_widget(chat_status, "status");
     gtk_box_pack_start(chat_page, chat_status, 0, 0, 0);
-    gtk_box_pack_start(chat_split, chat_page, 1, 1, 0);
-    gtk_notebook_append_page(notebook, chat_split, tab_label("Chat"));
+    gtk_notebook_append_page(notebook, chat_page, tab_label("Chat"));
 
     // Runs ---------------------------------------------------------------
     let runs_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1933,10 +1894,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.sim_entry = sim_entry;
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
-    app.rail = rail;
     app.rail_list = rail_list;
-    app.rail_collapse_button = rail_collapse;
-    app.chat_rail_button = chat_rail;
 
     let intro = chat_intro(&app.root);
     app.chat_append(&intro);
@@ -1948,8 +1906,6 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     connect(chat_new, "clicked", on_chat_new as *const (), data);
     connect(rail_new, "clicked", on_chat_new as *const (), data);
     connect(rail_refresh, "clicked", on_rail_refresh as *const (), data);
-    connect(rail_collapse, "clicked", on_toggle_rail as *const (), data);
-    connect(chat_rail, "clicked", on_toggle_rail as *const (), data);
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
     connect(
         sessions_refresh,
