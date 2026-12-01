@@ -240,6 +240,9 @@ struct App {
     session: Option<String>,
     session_generation: u64,
     session_cost_usd: f64,
+    /// Optional per-session spend cap in USD from `SIM_HARN_SESSION_COST_CAP`;
+    /// `0.0` disables the guard.
+    session_cost_cap: f64,
     runs_buffer: *mut c_void,
     runs_text: String,
     session_entry: *mut c_void,
@@ -277,6 +280,8 @@ enum Update {
         result: Result<(String, String), String>,
     },
     Progress(String),
+    /// Session id plus the daemon's restored-snapshot message, from a worker.
+    Undo(Result<(String, String), String>),
     Runs(Result<String, String>),
     Sessions(Result<String, String>),
     Sim(Result<String, String>),
@@ -292,15 +297,27 @@ struct ChatDone {
     turns: u32,
     tool_calls: u32,
     duration_ms: u64,
+    context_tokens: u32,
+    context_window: u32,
     tokens_in: u32,
     tokens_out: u32,
     estimated_cost_usd: f64,
+    blocked: u32,
+    trace_path: String,
+    sim_path: String,
+    files_changed: Vec<String>,
     approvals_required: u32,
     pending_approvals: Vec<harness_loop::run_report::PendingApproval>,
 }
 
 impl App {
     fn new(root: PathBuf) -> Self {
+        // Unset, unparsable, non-finite or non-positive all mean "no cap".
+        let session_cost_cap = std::env::var("SIM_HARN_SESSION_COST_CAP")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|cap| cap.is_finite() && *cap > 0.0)
+            .unwrap_or(0.0);
         Self {
             root,
             window: std::ptr::null_mut(),
@@ -320,6 +337,7 @@ impl App {
             session: None,
             session_generation: 0,
             session_cost_usd: 0.0,
+            session_cost_cap,
             runs_buffer: std::ptr::null_mut(),
             runs_text: String::new(),
             session_entry: std::ptr::null_mut(),
@@ -576,6 +594,16 @@ unsafe extern "C" fn on_destroy(_window: *mut c_void, data: *mut c_void) {
 /// data so callers can forward their own pointer unchanged.
 unsafe fn begin_turn(app: &mut App, prompt: String, _data: *mut c_void) {
     if app.chat_busy {
+        return;
+    }
+    if app.session_cost_cap > 0.0 && app.session_cost_usd >= app.session_cost_cap {
+        set_chat_status(
+            app,
+            &format!(
+                "session spend cap ${:.2} reached (${:.4}); start a new session or raise SIM_HARN_SESSION_COST_CAP",
+                app.session_cost_cap, app.session_cost_usd
+            ),
+        );
         return;
     }
     app.chat_busy = true;
@@ -838,6 +866,38 @@ unsafe extern "C" fn on_approval_response(dialog: *mut c_void, response: c_int, 
         }
         Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
     }
+}
+
+/// Restores the session's pre-run snapshot on a worker so the GTK thread never
+/// blocks on the filesystem. Ignores clicks with no session or mid-turn.
+unsafe extern "C" fn on_chat_undo(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    if app.chat_busy {
+        return;
+    }
+    let Some(session) = app.session.clone() else {
+        set_chat_status(app, "no session to undo");
+        return;
+    };
+    let root = app.root.clone();
+    app.activity_append(&format!("undo requested for {session}"));
+    set_chat_status(app, "restoring snapshot…");
+    let worker_session = session.clone();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            harness_daemon::chat::undo_session(&root, &worker_session)
+                .map(|message| (worker_session.clone(), message))
+                .map_err(|error| error.to_string())
+        }));
+        let result = match outcome {
+            Ok(result) => result,
+            Err(payload) => Err(format!(
+                "undo worker panicked: {}",
+                panic_payload_message(payload.as_ref())
+            )),
+        };
+        schedule(Update::Undo(result));
+    });
 }
 
 unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
@@ -1347,11 +1407,13 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "**sim_harn:** {reply}\n\n---\n_{} · {reason} · turns {} · tools {} · {} ms · {} in / {} out · ~${:.4} · session ~${:.4}_{}\n_run {} · session {}_\n\n",
+                        "**sim_harn:** {reply}\n\n---\n_{} · {reason} · turns {} · tools {} · {} ms · {} in / {} out · ~${:.4} · session ~${:.4} · ctx {}/{} · {} file(s)_{}\n_run {} · session {}_\n\n",
                         done.status.clone(),
                         done.turns, done.tool_calls, done.duration_ms,
                         done.tokens_in, done.tokens_out,
                         done.estimated_cost_usd, session_cost,
+                        done.context_tokens, done.context_window,
+                        done.files_changed.len(),
                         if done.approvals_required > 0 {
                             format!(" · {} approval(s): enter a prefix below", done.approvals_required)
                         } else {
@@ -1360,9 +1422,42 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                         done.run_id, done.session_id
                     ));
                     app.activity_append(&format!(
-                        "{} · {} turn(s) · {} tool call(s) · {} in / {} out tokens",
-                        done.status, done.turns, done.tool_calls, done.tokens_in, done.tokens_out
+                        "{} · {} turn(s) · {} tool call(s) · {} in / {} out tokens · ctx {}/{}{}",
+                        done.status,
+                        done.turns,
+                        done.tool_calls,
+                        done.tokens_in,
+                        done.tokens_out,
+                        done.context_tokens,
+                        done.context_window,
+                        if done.blocked > 0 {
+                            format!(" · {} blocked", done.blocked)
+                        } else {
+                            String::new()
+                        }
                     ));
+                    if !done.trace_path.is_empty() {
+                        app.activity_append(&format!("trace: {}", done.trace_path));
+                    }
+                    if !done.sim_path.is_empty() {
+                        app.activity_append(&format!("sim: {}", done.sim_path));
+                    }
+                    if !done.files_changed.is_empty() {
+                        let shown = done
+                            .files_changed
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let extra = done.files_changed.len().saturating_sub(4);
+                        let listing = if extra > 0 {
+                            format!("{shown}, +{extra} more")
+                        } else {
+                            shown
+                        };
+                        app.activity_append(&format!("files: {listing}"));
+                    }
                     if let Some(pending) = done.pending_approvals.first() {
                         if let Some(command) = pending
                             .arguments
@@ -1447,6 +1542,16 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
             app.activity_append(&format!("· {text}"));
             set_chat_status(app, &text);
         }
+        Update::Undo(result) => match result {
+            Ok((session, message)) => {
+                set_chat_status(app, &format!("restored snapshot {message}"));
+                app.activity_append(&format!("undo {session}: restored snapshot {message}"));
+            }
+            Err(message) => {
+                set_chat_status(app, &format!("undo failed: {message}"));
+                app.activity_append(&format!("undo failed: {message}"));
+            }
+        },
         Update::Runs(result) => match result {
             Ok(text) => {
                 app.runs_text = text;
@@ -1500,9 +1605,15 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         turns: outcome.turns,
         tool_calls: outcome.tool_calls,
         duration_ms: outcome.duration_ms,
+        context_tokens: outcome.context_tokens,
+        context_window: outcome.context_window,
         tokens_in: outcome.tokens_in,
         tokens_out: outcome.tokens_out,
         estimated_cost_usd: outcome.estimated_cost_usd,
+        blocked: outcome.blocked,
+        trace_path: outcome.trace_path,
+        sim_path: outcome.sim_path,
+        files_changed: outcome.files_changed,
         approvals_required: outcome.approvals_required,
         pending_approvals: outcome.pending_approvals.clone(),
     }
@@ -1927,6 +2038,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let chat_entry = gtk_entry_new();
     let chat_new = gtk_button_new_with_label(cstring("New").as_ptr());
+    let chat_undo = gtk_button_new_with_label(cstring("Undo").as_ptr());
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
     let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
     gtk_widget_set_sensitive(chat_stop, 0);
@@ -1934,6 +2046,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_approve = gtk_button_new_with_label(cstring("Approve").as_ptr());
     gtk_box_pack_start(chat_row, chat_entry, 1, 1, 0);
     gtk_box_pack_start(chat_row, chat_new, 0, 0, 0);
+    gtk_box_pack_start(chat_row, chat_undo, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_send, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_stop, 0, 0, 0);
     let approval_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -2065,6 +2178,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     connect(chat_stop, "clicked", on_chat_stop as *const (), data);
     connect(chat_approve, "clicked", on_chat_approve as *const (), data);
     connect(chat_new, "clicked", on_chat_new as *const (), data);
+    connect(chat_undo, "clicked", on_chat_undo as *const (), data);
     connect(rail_new, "clicked", on_chat_new as *const (), data);
     connect(rail_refresh, "clicked", on_rail_refresh as *const (), data);
     connect(rail_close, "clicked", on_rail_close as *const (), data);
