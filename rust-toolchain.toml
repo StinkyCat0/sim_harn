@@ -1,0 +1,6 @@
+[toolchain]
+# Use the installed stable channel: pinning a version here makes rustup
+# download a second full toolchain, which is wasteful on contributor machines.
+channel = "stable"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

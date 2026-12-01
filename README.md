@@ -1,9 +1,14 @@
 # sim_harn
 
+[![CI](https://github.com/StinkyCat0/sim_harn/actions/workflows/ci.yml/badge.svg)](https://github.com/StinkyCat0/sim_harn/actions/workflows/ci.yml)
+
 A verbose Rust harness for coding agents, and a working implementation of the
 Self-Improvement Memory (SIM) loop from
 [*Self-Improvement Memory Enables Continual Recursive Self-Improvement*](https://arxiv.org/abs/2611.18856)
 (Yu et al., arXiv:2611.18856).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, the gates CI runs, and
+the pull-request flow.
 
 The point is not a hidden agent. The point is that every boundary is an
 inspectable artifact:
