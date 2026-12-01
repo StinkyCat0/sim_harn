@@ -571,13 +571,11 @@ unsafe extern "C" fn on_destroy(_window: *mut c_void, data: *mut c_void) {
     gtk_main_quit();
 }
 
-unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
-    let app = app_mut(data);
+/// Starts a turn for `prompt`: guards against a busy app, records the prompt for
+/// an approval retry, and spawns the worker. `_data` is the handler's widget
+/// data so callers can forward their own pointer unchanged.
+unsafe fn begin_turn(app: &mut App, prompt: String, _data: *mut c_void) {
     if app.chat_busy {
-        return;
-    }
-    let prompt = entry_text(app.chat_entry).trim().to_string();
-    if prompt.is_empty() {
         return;
     }
     app.chat_busy = true;
@@ -633,6 +631,15 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
         }
         schedule(Update::Chat(worker_slot));
     });
+}
+
+unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    let prompt = entry_text(app.chat_entry).trim().to_string();
+    if prompt.is_empty() {
+        return;
+    }
+    begin_turn(app, prompt, data);
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -697,8 +704,14 @@ unsafe extern "C" fn on_chat_approve(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.approval_session = app.session.clone();
-    if let Err(error) = grant_approval(app, &prefix) {
-        set_chat_status(app, &format!("approval failed: {error}"));
+    match grant_approval(app, &prefix) {
+        Ok(_) => {
+            if let Some(prompt) = app.last_prompt.clone() {
+                set_chat_status(app, "approved · retrying turn");
+                begin_turn(app, prompt, data);
+            }
+        }
+        Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
     }
 }
 
@@ -706,7 +719,11 @@ unsafe extern "C" fn on_chat_approve(_button: *mut c_void, data: *mut c_void) {
 /// The dialog owns an `ApprovalRequest` and grants from its `"response"`
 /// handler, so no nested loop runs inside the idle callback and no `&mut App`
 /// borrow spans a GTK event iteration.
-unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::PendingApproval) {
+unsafe fn prompt_approval(
+    app: &mut App,
+    pending: &harness_loop::run_report::PendingApproval,
+    pending_count: usize,
+) {
     if app.window.is_null() {
         return;
     }
@@ -718,7 +735,7 @@ unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::Pen
         .to_string();
     app.activity_append(&format!("approval needed: {} {}", pending.tool, prefix));
     let title = cstring("Approval needed");
-    let approve = cstring("Approve");
+    let approve = cstring("Approve & retry");
     let cancel = cstring("Cancel");
     let dialog = gtk_dialog_new_with_buttons(
         title.as_ptr(),
@@ -735,12 +752,16 @@ unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::Pen
     }
     let content = gtk_dialog_get_content_area(dialog);
     if !content.is_null() {
-        let body = cstring(&format!(
+        let mut body = format!(
             "Approval needed\n\nTool: {}\nReason: {}\n\nCommand / prefix:\n{}",
             pending.tool, pending.reason, prefix
-        ));
+        );
+        if pending_count > 1 {
+            body.push_str(&format!(" · {pending_count} pending"));
+        }
+        let body = cstring(&body);
         let hint = cstring(
-            "The grant is stored for this session; send the same prompt again after approving.",
+            "The grant is stored for this session and the current prompt retries automatically.",
         );
         let list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         if !list.is_null() {
@@ -806,7 +827,15 @@ unsafe extern "C" fn on_approval_response(dialog: *mut c_void, response: c_int, 
         return;
     }
     match grant_approval(app, &request.prefix) {
-        Ok(_) => app.chat_append(&format!("**Approved:** `{}`\n\n", request.prefix)),
+        Ok(_) => {
+            app.chat_append(&format!("**Approved:** `{}`\n\n", request.prefix));
+            if app.session == request.session {
+                if let Some(prompt) = app.last_prompt.clone() {
+                    set_chat_status(app, "approved · retrying turn");
+                    begin_turn(app, prompt, request.app);
+                }
+            }
+        }
         Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
     }
 }
@@ -1357,7 +1386,7 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                         }
                         set_approval_visible(app, true);
                         app.approval_session = Some(done.session_id.clone());
-                        prompt_approval(app, pending);
+                        prompt_approval(app, pending, done.pending_approvals.len());
                         if !app.approval_entry.is_null() {
                             gtk_widget_grab_focus(app.approval_entry);
                         }
