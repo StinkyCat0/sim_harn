@@ -40,6 +40,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Fetch dependencies
+        run: cargo fetch --locked --config net.offline=false
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -53,6 +55,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install GTK3 headers
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+      - name: Fetch dependencies
+        run: cargo fetch --locked --config net.offline=false
       - name: Test workspace
         run: cargo test --workspace
 
@@ -66,6 +70,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install GTK3 headers
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
+      - name: Fetch dependencies
+        run: cargo fetch --locked --config net.offline=false
       - name: Build release binaries
         run: cargo build --release -p harness-cli -p harness-desktop
       - name: Run scripted evolve suite
