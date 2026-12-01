@@ -33,6 +33,8 @@ const GTK_ACCEL_VISIBLE: c_int = 1;
 const G_SOURCE_REMOVE: c_int = 0;
 const G_SOURCE_CONTINUE: c_int = 1;
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
+const GTK_POLICY_AUTOMATIC: c_int = 1;
+const GTK_POLICY_NEVER: c_int = 2;
 
 /// Opaque `GtkTextIter`: GTK3's struct is far smaller, but the FFI only needs
 /// a suitably aligned scratch area that the library may fill in place.
@@ -99,6 +101,7 @@ extern "C" {
     fn gtk_entry_get_text(entry: *mut c_void) -> *const c_char;
     fn gtk_entry_set_text(entry: *mut c_void, text: *const c_char);
     fn gtk_scrolled_window_new(horizontal: *mut c_void, vertical: *mut c_void) -> *mut c_void;
+    fn gtk_scrolled_window_set_policy(scroll: *mut c_void, horizontal: c_int, vertical: c_int);
     fn gtk_text_view_new() -> *mut c_void;
     fn gtk_text_view_get_buffer(view: *mut c_void) -> *mut c_void;
     fn gtk_text_view_set_editable(view: *mut c_void, editable: c_int);
@@ -985,7 +988,7 @@ unsafe fn build_session_card(app: &mut App, data: *mut c_void, id: &str) {
     let title_text = if summary.description.trim().is_empty() {
         session_meta::short_id(id)
     } else {
-        one_line(summary.description.trim(), 36)
+        one_line(summary.description.trim(), 24)
     };
     let title = gtk_button_new_with_label(cstring(&title_text).as_ptr());
     style_widget(title, "card-title");
@@ -1707,7 +1710,8 @@ label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
 label#subtitle { color: rgba(148, 163, 184, 0.85); font-size: 12px; }
 label#status { color: rgba(148, 163, 184, 0.9); font-family: monospace; font-size: 12px; }
 box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
-box#rail { background-color: #05070a; background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(3, 5, 8, 0.99)); border: 1px solid rgba(148, 163, 184, 0.10); border-radius: 5px; padding: 8px; }
+box#rail { background-color: #05070a; background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(3, 5, 8, 0.99)); border: 1px solid rgba(148, 163, 184, 0.10); border-radius: 5px; padding: 0; }
+box#rail-head { padding: 8px; }
 label#rail-title { font-weight: 800; font-size: 13px; color: #e2e8f0; }
 box#session-card { background-color: rgba(6, 8, 12, 0.94); border: none; border-bottom: 1px solid rgba(148, 163, 184, 0.10); border-radius: 3px; padding: 9px 10px; }
 button#card-title { font-weight: 650; font-size: 12.5px; padding: 4px 6px; background-color: transparent; background-image: none; border: none; border-radius: 3px; box-shadow: none; }
@@ -1780,10 +1784,14 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(rail_header, rail_title, 1, 1, 0);
     gtk_box_pack_start(rail_header, rail_refresh, 0, 0, 0);
     gtk_box_pack_start(rail_header, rail_collapse, 0, 0, 0);
-    gtk_box_pack_start(rail, rail_header, 0, 0, 0);
+    let rail_head = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    style_widget(rail_head, "rail-head");
+    gtk_box_pack_start(rail_head, rail_header, 0, 0, 0);
     let rail_new = gtk_button_new_with_label(cstring("New chat").as_ptr());
-    gtk_box_pack_start(rail, rail_new, 0, 0, 0);
+    gtk_box_pack_start(rail_head, rail_new, 0, 0, 0);
+    gtk_box_pack_start(rail, rail_head, 0, 0, 0);
     let rail_scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
+    gtk_scrolled_window_set_policy(rail_scroll, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
