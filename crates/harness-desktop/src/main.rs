@@ -17,6 +17,7 @@ use harness_loop::StepRecord;
 use harness_schema::{RunManifest, SimRecord};
 
 mod render;
+mod session_meta;
 
 // GTK/GLib enums and constants used by the calls below.
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
@@ -77,6 +78,7 @@ extern "C" {
         padding: c_uint,
     );
     fn gtk_button_new_with_label(label: *const c_char) -> *mut c_void;
+    fn gtk_button_set_label(button: *mut c_void, label: *const c_char);
     fn gtk_label_new(label: *const c_char) -> *mut c_void;
     fn gtk_label_set_text(label: *mut c_void, text: *const c_char);
     fn gtk_label_set_line_wrap(label: *mut c_void, wrap: c_int);
@@ -138,6 +140,7 @@ extern "C" {
     fn gtk_widget_set_name(widget: *mut c_void, name: *const c_char);
     fn gtk_widget_set_no_show_all(widget: *mut c_void, no_show_all: c_int);
     fn gtk_widget_set_visible(widget: *mut c_void, visible: c_int);
+    fn gtk_widget_get_visible(widget: *mut c_void) -> c_int;
     fn gtk_widget_set_margin_start(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_end(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_top(widget: *mut c_void, margin: c_int);
@@ -238,6 +241,10 @@ struct App {
     activity_buffer: *mut c_void,
     activity_text: String,
     split_open: bool,
+    rail: *mut c_void,
+    rail_list: *mut c_void,
+    rail_cards: Vec<*mut c_void>,
+    rail_open: bool,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -262,7 +269,6 @@ struct ChatDone {
     run_id: String,
     turns: u32,
     tool_calls: u32,
-    steps: usize,
     duration_ms: u64,
     tokens_in: u32,
     tokens_out: u32,
@@ -304,6 +310,10 @@ impl App {
             activity_buffer: std::ptr::null_mut(),
             activity_text: String::new(),
             split_open: false,
+            rail: std::ptr::null_mut(),
+            rail_list: std::ptr::null_mut(),
+            rail_cards: Vec::new(),
+            rail_open: true,
         }
     }
 
@@ -776,6 +786,191 @@ unsafe extern "C" fn on_session_pick(_button: *mut c_void, data: *mut c_void) {
     });
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_else(now_ms)
+}
+
+/// One leaked toggle per card: it remembers which details box and arrow it
+/// controls. The widgets outlive the stack frame, so no cleanup runs here.
+struct CardToggle {
+    app: *mut c_void,
+    details: *mut c_void,
+    arrow: *mut c_void,
+}
+
+unsafe extern "C" fn on_card_toggle(_button: *mut c_void, data: *mut c_void) {
+    let toggle = &*(data as *const CardToggle);
+    // Keep the app reference live so the callback always resolves the same
+    // leaked state as the rest of the widgets.
+    let _ = app_mut(toggle.app);
+    if toggle.details.is_null() || toggle.arrow.is_null() {
+        return;
+    }
+    if gtk_widget_get_visible(toggle.details) != 0 {
+        gtk_widget_set_no_show_all(toggle.details, 1);
+        gtk_widget_set_visible(toggle.details, 0);
+        gtk_button_set_label(toggle.arrow, cstring("▸").as_ptr());
+    } else {
+        gtk_widget_set_no_show_all(toggle.details, 0);
+        gtk_widget_show_all(toggle.details);
+        gtk_button_set_label(toggle.arrow, cstring("▾").as_ptr());
+    }
+}
+
+unsafe fn detail_label(text: &str) -> *mut c_void {
+    let label = gtk_label_new(cstring(text).as_ptr());
+    style_widget(label, "card-detail");
+    gtk_label_set_line_wrap(label, 1);
+    gtk_label_set_max_width_chars(label, 30);
+    label
+}
+
+unsafe fn build_session_card(app: &mut App, data: *mut c_void, id: &str) {
+    let session_path = app
+        .root
+        .join(".sim_harn")
+        .join("sessions")
+        .join(format!("{id}.json"));
+    let Ok(session_json) = std::fs::read_to_string(&session_path) else {
+        return;
+    };
+    let Some(summary) = session_meta::describe(id, &session_json) else {
+        return;
+    };
+    let sim_path = app
+        .root
+        .join(".sim_harn")
+        .join("sim")
+        .join(format!("{id}.json"));
+    let sim_tail = std::fs::read_to_string(&sim_path)
+        .ok()
+        .map(|json| session_meta::sim_tail(&json, 3))
+        .unwrap_or_default();
+
+    let card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    style_widget(card, "session-card");
+
+    let header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    let arrow = gtk_button_new_with_label(cstring("▸").as_ptr());
+    style_widget(arrow, "disclosure");
+    let title_text = if summary.description.trim().is_empty() {
+        session_meta::short_id(id)
+    } else {
+        one_line(summary.description.trim(), 36)
+    };
+    let title = gtk_button_new_with_label(cstring(&title_text).as_ptr());
+    let pick = Box::into_raw(Box::new(SessionPick {
+        app: data,
+        id: id.to_string(),
+    }));
+    connect(
+        title,
+        "clicked",
+        on_session_pick as *const (),
+        pick as *mut c_void,
+    );
+    gtk_box_pack_start(header, arrow, 0, 0, 0);
+    gtk_box_pack_start(header, title, 1, 1, 0);
+    gtk_box_pack_start(card, header, 0, 0, 0);
+
+    let details = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    let age = session_meta::age_label(now_ms(), file_mtime_ms(&session_path));
+    let meta = format!(
+        "{} · {} · {} events · {} tool calls",
+        summary.id, age, summary.events, summary.tools
+    );
+    gtk_box_pack_start(details, detail_label(&meta), 0, 0, 0);
+    if sim_tail.is_empty() {
+        gtk_box_pack_start(details, detail_label("No SIM attempts yet"), 0, 0, 0);
+    } else {
+        for line in &sim_tail {
+            gtk_box_pack_start(details, detail_label(line), 0, 0, 0);
+        }
+    }
+    gtk_widget_set_no_show_all(details, 1);
+    gtk_widget_set_visible(details, 0);
+    gtk_box_pack_start(card, details, 0, 0, 0);
+
+    let toggle = Box::into_raw(Box::new(CardToggle {
+        app: data,
+        details,
+        arrow,
+    }));
+    connect(
+        arrow,
+        "clicked",
+        on_card_toggle as *const (),
+        toggle as *mut c_void,
+    );
+
+    gtk_box_pack_start(app.rail_list, card, 0, 0, 0);
+    gtk_widget_show_all(card);
+    app.rail_cards.push(card);
+}
+
+/// Rebuilds the session rail, destroying the previous cards first so an
+/// arbitrary number of refreshes never piles up visible widgets.
+unsafe fn rebuild_rail(app: &mut App, data: *mut c_void) {
+    for card in app.rail_cards.drain(..) {
+        if !card.is_null() {
+            gtk_widget_destroy(card);
+        }
+    }
+    if app.rail_list.is_null() {
+        return;
+    }
+    let ids = session_ids(&app.root);
+    if ids.is_empty() {
+        let empty = gtk_label_new(cstring("No sessions yet").as_ptr());
+        style_widget(empty, "subtitle");
+        gtk_box_pack_start(app.rail_list, empty, 0, 0, 0);
+        gtk_widget_show_all(empty);
+        app.rail_cards.push(empty);
+        return;
+    }
+    for id in &ids {
+        build_session_card(app, data, id);
+    }
+}
+
+unsafe fn set_rail(app: &mut App) {
+    if app.rail.is_null() {
+        return;
+    }
+    if app.rail_open {
+        gtk_widget_set_no_show_all(app.rail, 0);
+        gtk_widget_show_all(app.rail);
+        set_chat_status(app, "session bar open");
+    } else {
+        gtk_widget_set_no_show_all(app.rail, 1);
+        gtk_widget_set_visible(app.rail, 0);
+        set_chat_status(app, "session bar hidden · Sessions to show");
+    }
+}
+
+unsafe extern "C" fn on_toggle_rail(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    app.rail_open = !app.rail_open;
+    set_rail(app);
+}
+
+unsafe extern "C" fn on_rail_refresh(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    rebuild_rail(app, data);
+}
+
 unsafe extern "C" fn on_sim_load(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     let requested = entry_text(app.sim_entry).trim().to_string();
@@ -927,9 +1122,10 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "**sim_harn:** {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms · {} in / {} out tokens · ~${:.4}{}]\n[run {} · session {}]\n\n",
-                        done.status, reason, done.turns, done.tool_calls, done.steps,
-                        done.duration_ms, done.tokens_in, done.tokens_out,
+                        "**sim_harn:** {reply}\n\n---\n_{} · {reason} · turns {} · tools {} · {} ms · {} in / {} out · ~${:.4}_{}\n_run {} · session {}_\n\n",
+                        done.status.clone(),
+                        done.turns, done.tool_calls, done.duration_ms,
+                        done.tokens_in, done.tokens_out,
                         done.estimated_cost_usd,
                         if done.approvals_required > 0 {
                             format!(" · {} approval(s): enter a prefix below", done.approvals_required)
@@ -1070,7 +1266,6 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         run_id: outcome.run_id.to_string(),
         turns: outcome.turns,
         tool_calls: outcome.tool_calls,
-        steps: outcome.steps.len(),
         duration_ms: outcome.duration_ms,
         tokens_in: outcome.tokens_in,
         tokens_out: outcome.tokens_out,
@@ -1343,7 +1538,7 @@ button:active { background-color: rgba(15, 118, 110, 0.85); color: #f0fdfa; }
 entry { background-color: rgba(30, 41, 59, 0.45); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 10px; padding: 7px 10px; }
 entry:focus { border-color: #14b8a6; }
 scrolledwindow, viewport { background-color: transparent; }
-textview text { background-color: rgba(8, 13, 26, 0.72); color: #e2e8f0; }
+textview text { background-color: rgba(8, 13, 26, 0.72); color: #e2e8f0; border-radius: 12px; }
 textview#chat { padding: 10px 12px; }
 textview#chat text { font-size: 13.5px; background-color: rgba(8, 13, 26, 0.55); border-radius: 14px; color: #e5e7eb; }
 label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
@@ -1352,6 +1547,10 @@ label#status { color: rgba(148, 163, 184, 0.9); font-family: monospace; font-siz
 box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 14px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
 box#rail { background-color: rgba(10, 16, 30, 0.5); border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 16px; padding: 12px; }
 label#rail-title { font-weight: 800; font-size: 13px; color: #e2e8f0; }
+box#session-card { background-color: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 12px; padding: 8px; }
+button#disclosure { padding: 0 6px; min-width: 0; min-height: 0; font-size: 11px; color: rgba(148, 163, 184, 0.9); background-color: transparent; background-image: none; border: 1px solid transparent; box-shadow: none; }
+button#disclosure:hover { background-color: rgba(51, 65, 85, 0.6); }
+label#card-detail { font-size: 11px; color: rgba(148, 163, 184, 0.78); }
 scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 6px; }
 "#;
     let provider = gtk_css_provider_new();
@@ -1408,46 +1607,24 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     margins(chat_split, 16);
 
-    // Persistent session rail on the left.
+    // Persistent session rail on the left: header controls plus glass cards.
     let rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     style_widget(rail, "rail");
-    gtk_widget_set_size_request(rail, 210, -1);
+    gtk_widget_set_size_request(rail, 220, -1);
+    let rail_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     let rail_title = gtk_label_new(cstring("Sessions").as_ptr());
     style_widget(rail_title, "rail-title");
-    gtk_box_pack_start(rail, rail_title, 0, 0, 0);
+    let rail_refresh = gtk_button_new_with_label(cstring("Refresh").as_ptr());
+    let rail_collapse = gtk_button_new_with_label(cstring("◂").as_ptr());
+    style_widget(rail_collapse, "disclosure");
+    gtk_box_pack_start(rail_header, rail_title, 1, 1, 0);
+    gtk_box_pack_start(rail_header, rail_refresh, 0, 0, 0);
+    gtk_box_pack_start(rail_header, rail_collapse, 0, 0, 0);
+    gtk_box_pack_start(rail, rail_header, 0, 0, 0);
     let rail_new = gtk_button_new_with_label(cstring("New chat").as_ptr());
     gtk_box_pack_start(rail, rail_new, 0, 0, 0);
     let rail_scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
-    let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    let stored_sessions = session_ids(&app.root);
-    if stored_sessions.is_empty() {
-        let empty = gtk_label_new(cstring("No sessions yet").as_ptr());
-        style_widget(empty, "subtitle");
-        gtk_box_pack_start(rail_list, empty, 0, 0, 0);
-    } else {
-        for id in &stored_sessions {
-            let short: String = id
-                .chars()
-                .rev()
-                .take(8)
-                .collect::<Vec<char>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let button = gtk_button_new_with_label(cstring(&short).as_ptr());
-            let pick = Box::into_raw(Box::new(SessionPick {
-                app: data,
-                id: id.clone(),
-            }));
-            connect(
-                button,
-                "clicked",
-                on_session_pick as *const (),
-                pick as *mut c_void,
-            );
-            gtk_box_pack_start(rail_list, button, 0, 0, 0);
-        }
-    }
+    let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
     gtk_box_pack_start(chat_split, rail, 0, 0, 0);
@@ -1459,6 +1636,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
 
     let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let chat_entry = gtk_entry_new();
+    let chat_rail = gtk_button_new_with_label(cstring("Sessions").as_ptr());
     let chat_new = gtk_button_new_with_label(cstring("New").as_ptr());
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
     let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
@@ -1466,6 +1644,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let approval_entry = gtk_entry_new();
     let chat_approve = gtk_button_new_with_label(cstring("Approve").as_ptr());
     gtk_box_pack_start(chat_row, chat_entry, 1, 1, 0);
+    gtk_box_pack_start(chat_row, chat_rail, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_new, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_send, 0, 0, 0);
     gtk_box_pack_start(chat_row, chat_stop, 0, 0, 0);
@@ -1586,15 +1765,21 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.sim_entry = sim_entry;
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
+    app.rail = rail;
+    app.rail_list = rail_list;
 
     let intro = chat_intro(&app.root);
     app.chat_append(&intro);
+    rebuild_rail(app, data);
 
     connect(chat_send, "clicked", on_chat_send as *const (), data);
     connect(chat_stop, "clicked", on_chat_stop as *const (), data);
     connect(chat_approve, "clicked", on_chat_approve as *const (), data);
     connect(chat_new, "clicked", on_chat_new as *const (), data);
     connect(rail_new, "clicked", on_chat_new as *const (), data);
+    connect(rail_refresh, "clicked", on_rail_refresh as *const (), data);
+    connect(rail_collapse, "clicked", on_toggle_rail as *const (), data);
+    connect(chat_rail, "clicked", on_toggle_rail as *const (), data);
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
     connect(
         sessions_refresh,
