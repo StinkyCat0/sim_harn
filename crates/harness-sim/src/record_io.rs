@@ -58,29 +58,37 @@ pub fn decode(path: &Path, text: &str) -> Result<SimRecord, RecordError> {
             file: file.clone(),
             message: error.to_string(),
         })?;
-    let schema = schema_document::document("harness/sim-record.schema.json")
-        .expect("sim-record schema is embedded");
-    if let Err(errors) = validate(&schema, &value) {
-        let first = &errors[0];
-        return Err(RecordError::Schema {
-            file,
-            pointer: first.pointer.clone(),
-            message: format!("{}: {}", first.keyword, first.message),
-        });
-    }
+    validate_value(&file, &value)?;
     serde_json::from_value(value).map_err(|error| RecordError::Parse {
         file,
         message: error.to_string(),
     })
 }
 
+/// Validate a serialized record against the embedded schema. Shared by
+/// `decode` and `save_atomic` so a record that cannot be loaded can never be
+/// written.
+fn validate_value(file: &str, value: &serde_json::Value) -> Result<(), RecordError> {
+    let schema = schema_document::document("harness/sim-record.schema.json")
+        .expect("sim-record schema is embedded");
+    if let Err(errors) = validate(&schema, value) {
+        let first = &errors[0];
+        return Err(RecordError::Schema {
+            file: file.to_string(),
+            pointer: first.pointer.clone(),
+            message: format!("{}: {}", first.keyword, first.message),
+        });
+    }
+    Ok(())
+}
+
 /// Write via a temporary file in the same directory, fsync it, rename, then
 /// fsync the directory. A reader never sees a half-written ledger.
 pub fn save_atomic(path: &Path, record: &SimRecord) -> Result<(), RecordError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(record)
+    let value =
+        serde_json::to_value(record).map_err(|error| RecordError::Serialize(error.to_string()))?;
+    validate_value(&path.display().to_string(), &value)?;
+    let bytes = serde_json::to_vec_pretty(&value)
         .map_err(|error| RecordError::Serialize(error.to_string()))?;
     write_synced(path, &bytes)
 }
@@ -110,4 +118,116 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {
 
 pub fn to_json<T: Serialize>(value: &T) -> Result<Vec<u8>, RecordError> {
     serde_json::to_vec_pretty(value).map_err(|error| RecordError::Serialize(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use harness_schema::{
+        Attempt, AttemptId, HarnessDigest, PolicyRef, Problem, ProblemId, Provenance, RunId,
+        SimRecord,
+    };
+
+    use super::{load, save_atomic};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("sim-record-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn attempt(index: u32) -> Attempt {
+        Attempt {
+            attempt_id: AttemptId::parse(&format!("P1:a{index}")).unwrap(),
+            round: 0,
+            sample: 0,
+            accepted: false,
+            backfilled: false,
+            what: "tighten the completion gate".into(),
+            files: Vec::new(),
+            predicted: Vec::new(),
+            fixed: Vec::new(),
+            missed: Vec::new(),
+            passed: 0,
+            total: 0,
+            domain: "coding_source".into(),
+            provenance: Provenance {
+                run_id: RunId::parse("run-1700000000000-a1b2c3").unwrap(),
+                domain: "coding_source".into(),
+                benchmark: "local_coding_v1".into(),
+                policy: PolicyRef {
+                    provider: "scripted".into(),
+                    model: "scripted".into(),
+                },
+                harness_digest: HarnessDigest::parse(&format!("sha256:{}", "a".repeat(64)))
+                    .unwrap(),
+                round: 0,
+            },
+        }
+    }
+
+    fn record_with_attempts(count: u32) -> SimRecord {
+        let mut record = SimRecord::empty();
+        record.next_id = 2;
+        record.problems.push(Problem {
+            id: ProblemId::parse("P1").unwrap(),
+            name: "premature completion".into(),
+            opened_round: 0,
+            attempts: (0..count).map(attempt).collect(),
+        });
+        record
+    }
+
+    #[test]
+    fn valid_record_saves_and_reloads() {
+        let dir = TempDir::new("valid");
+        let path = dir.path().join("sim/sim.json");
+        let record = record_with_attempts(2);
+
+        save_atomic(&path, &record).unwrap();
+
+        assert_eq!(load(&path).unwrap(), record);
+    }
+
+    #[test]
+    fn record_over_attempt_cap_is_rejected_without_touching_disk() {
+        let dir = TempDir::new("over-cap");
+        let path = dir.path().join("sim.json");
+        let valid = record_with_attempts(1);
+        save_atomic(&path, &valid).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let error = save_atomic(&path, &record_with_attempts(257)).unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            message.contains("maxItems")
+                || message.contains("maximum 256")
+                || message.contains("/problems/0"),
+            "unexpected error message: {message}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(load(&path).unwrap(), valid);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
