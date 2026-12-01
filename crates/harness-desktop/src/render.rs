@@ -28,7 +28,9 @@ pub fn markdown_to_pango(text: &str) -> String {
                 body.push(lines[i]);
                 i += 1;
             }
-            let mut rendered = String::from("<span font_family=\"monospace\">");
+            let mut rendered = String::from(
+                "<span font_family=\"monospace\" background=\"#0e1726\" foreground=\"#dbeafe\">",
+            );
             escape_into(&mut rendered, &body.join("\n"));
             rendered.push_str("</span>");
             out.push(rendered);
@@ -41,6 +43,11 @@ pub fn markdown_to_pango(text: &str) -> String {
 }
 
 fn render_line(line: &str) -> String {
+    // A horizontal rule: exactly three hyphens, ignoring trailing spaces.
+    if line.trim_end_matches(' ') == "---" {
+        return "<span foreground=\"#475569\">────────────────────────────────</span>".to_string();
+    }
+
     // Headings: one to six leading hashes, then end of line or a space.
     let hashes = line.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&hashes) {
@@ -243,8 +250,36 @@ mod tests {
     fn fenced_block_keeps_newlines_and_leading_spaces() {
         assert_eq!(
             markdown_to_pango("```rust\n<tag>\n\n    indented\n```"),
-            "<span font_family=\"monospace\">&lt;tag&gt;\n\n    indented</span>"
+            "<span font_family=\"monospace\" background=\"#0e1726\" foreground=\"#dbeafe\">&lt;tag&gt;\n\n    indented</span>"
         );
+    }
+
+    #[test]
+    fn fenced_block_wraps_with_background_and_foreground() {
+        let out = markdown_to_pango("```\nlet x = a < b;\n```");
+        assert_eq!(
+            out,
+            "<span font_family=\"monospace\" background=\"#0e1726\" foreground=\"#dbeafe\">let x = a &lt; b;</span>"
+        );
+        assert!(out.contains("&lt;"));
+        assert_eq!(out.matches("<span").count(), 1);
+        assert!(!out.contains("a < b"));
+        assert!(out.contains("background=\"#0e1726\""));
+        assert!(out.contains("foreground=\"#dbeafe\""));
+    }
+
+    #[test]
+    fn horizontal_rule_renders_as_dim_rule() {
+        assert_eq!(
+            markdown_to_pango("---"),
+            "<span foreground=\"#475569\">────────────────────────────────</span>"
+        );
+        assert_eq!(
+            markdown_to_pango("---   "),
+            "<span foreground=\"#475569\">────────────────────────────────</span>"
+        );
+        assert_eq!(markdown_to_pango("--"), "--");
+        assert_eq!(markdown_to_pango("----"), "----");
     }
 
     #[test]
