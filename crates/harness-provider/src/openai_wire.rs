@@ -58,6 +58,10 @@ pub fn parse_reply(body: &Value) -> Result<ModelReply, String> {
     Ok(ModelReply {
         text,
         tool_calls: calls,
+        finish_reason: body
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         tokens_in: tokens(body.pointer("/usage/prompt_tokens")),
         tokens_out: tokens(body.pointer("/usage/completion_tokens")),
     })
@@ -110,6 +114,7 @@ mod tests {
     fn parses_openai_reply_with_tool_calls_and_usage() {
         let body = json!({
             "choices": [{
+                "finish_reason": "length",
                 "message": {
                     "content": "reading it",
                     "tool_calls": [{
@@ -123,6 +128,7 @@ mod tests {
             "usage": { "prompt_tokens": 11, "completion_tokens": 7 }
         });
         let reply = parse_reply(&body).unwrap();
+        assert!(reply.is_truncated());
         assert_eq!(reply.text, "reading it");
         assert_eq!(
             reply.tool_calls,

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use harness_provider::ProviderConfig;
+use harness_provider::{ModelReply, ProviderConfig};
 
 use crate::proposer::{Candidate, ProposeContext, Proposer, ProposerError};
 
@@ -15,30 +15,59 @@ pub struct ModelProposer {
 
 impl Proposer for ModelProposer {
     fn propose(&self, context: &ProposeContext<'_>) -> Result<Vec<Candidate>, ProposerError> {
+        let config = proposal_config(&self.config);
         let prompt = build_prompt(context)?;
-        let reply = harness_provider::complete(&self.config, &prompt, &[])
+        let reply = harness_provider::complete(&config, &prompt, &[])
             .map_err(|error| ProposerError::new(error.to_string()))?;
         match parse_candidates(&reply.text) {
             Ok(candidates) => Ok(candidates),
             Err(first) => {
                 // Models sometimes emit `null` for a required string or wrap the
-                // object in prose. One repair turn is cheaper than losing the
-                // round; the retry sees the exact contract error.
-                let repair = format!(
-                    "{PROPOSER_PROMPT}\n\n## Repair\n\nYour previous reply was invalid: {first}\n\
-                     Return only the JSON object in the output contract. Every required string \
-                     (`newProblemName`, `rationale`, each `path` and `op`) must be a non-null \
-                     string. `citedProblemId` and `newProblemId` are either an existing id such \
-                     as \"P1\" or null; never a placeholder like \"none\".\n\n\
-                     Previous reply:\n{}",
-                    reply.text
-                );
-                let repaired = harness_provider::complete(&self.config, &repair, &[])
+                // object in prose, and a long reply can be cut off at the token
+                // ceiling. One repair turn is cheaper than losing the round; the
+                // retry sees the exact contract error or a smaller ask.
+                let repair = repair_prompt(&prompt, &first, &reply);
+                let repaired = harness_provider::complete(&config, &repair, &[])
                     .map_err(|error| ProposerError::new(error.to_string()))?;
                 parse_candidates(&repaired.text)
                     .map_err(|second| ProposerError::new(format!("{first}; retry: {second}")))
             }
         }
+    }
+}
+
+/// The proposer writes whole harness files, so its reply ceiling is the model's
+/// documented maximum, not the chat-sized `maxTokens` in `provider.json`.
+pub fn proposal_config(config: &ProviderConfig) -> ProviderConfig {
+    let mut config = config.clone();
+    if let Some(preset) = harness_provider::preset(&config.preset) {
+        config.max_tokens = config.max_tokens.max(preset.max_output_tokens);
+    }
+    config
+}
+
+/// Retry prompt: a truncated reply needs a smaller target, an invalid one needs
+/// the contract restated with the reply it produced.
+pub fn repair_prompt(prompt: &str, error: &ProposerError, reply: &ModelReply) -> String {
+    if reply.is_truncated() {
+        format!(
+            "{prompt}\n\n## Repair\n\nYour previous reply was cut off by the reply limit \
+             (finish reason `{}`) after {} bytes, so the JSON is incomplete. Return exactly \
+             one candidate. Keep every `content` complete, include only the files you \
+             actually change, and reply with the JSON object only.",
+            reply.finish_reason.as_deref().unwrap_or("length"),
+            reply.text.len()
+        )
+    } else {
+        format!(
+            "{prompt}\n\n## Repair\n\nYour previous reply was invalid: {error}\n\
+             Return only the JSON object in the output contract. Every required string \
+             (`newProblemName`, `rationale`, each `path` and `op`) must be a non-null \
+             string. `citedProblemId` and `newProblemId` are either an existing id such \
+             as \"P1\" or null; never a placeholder like \"none\".\n\n\
+             Previous reply:\n{}",
+            reply.text
+        )
     }
 }
 
@@ -213,5 +242,39 @@ mod tests {
         assert!(prompt.contains("### prompts/task.md"));
         let harness_at = prompt.find("## Current harness").unwrap();
         assert!(harness_at < prompt.find("## Current SIM").unwrap());
+    }
+
+    #[test]
+    fn proposal_calls_raise_a_chat_sized_ceiling_to_the_preset_max() {
+        let mut config = ProviderConfig::from_preset("deepseek").unwrap();
+        config.max_tokens = 2048;
+        assert_eq!(proposal_config(&config).max_tokens, 8192);
+
+        config.max_tokens = 32_000;
+        assert_eq!(proposal_config(&config).max_tokens, 32_000);
+    }
+
+    #[test]
+    fn truncation_repair_asks_for_one_complete_candidate() {
+        let reply = ModelReply {
+            text: "{\"candidates\":[{".into(),
+            finish_reason: Some("length".into()),
+            ..ModelReply::default()
+        };
+        let prompt = repair_prompt("BASE", &ProposerError::new("EOF"), &reply);
+        assert!(prompt.starts_with("BASE"));
+        assert!(prompt.contains("exactly one candidate"));
+        assert!(!prompt.contains("Previous reply"));
+    }
+
+    #[test]
+    fn invalid_reply_repair_restates_the_contract_and_the_reply() {
+        let reply = ModelReply {
+            text: "{\"candidates\":[]}".into(),
+            ..ModelReply::default()
+        };
+        let prompt = repair_prompt("BASE", &ProposerError::new("bad"), &reply);
+        assert!(prompt.contains("invalid: bad"));
+        assert!(prompt.contains("Previous reply:\n{\"candidates\":[]}"));
     }
 }

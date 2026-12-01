@@ -95,6 +95,16 @@ pub fn parse_reply(body: &Value) -> Result<ModelReply, String> {
     Ok(ModelReply {
         text: text.trim().to_string(),
         tool_calls: calls,
+        finish_reason: match response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+        {
+            Some("max_output_tokens") => Some("length".into()),
+            _ => response
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
         tokens_in: tokens(response.pointer("/usage/input_tokens")),
         tokens_out: tokens(response.pointer("/usage/output_tokens")),
     })
@@ -200,6 +210,16 @@ mod tests {
             "usage": { "input_tokens": 1, "output_tokens": 1 }
         }}]);
         assert_eq!(parse_reply(&events).unwrap().text, "ok");
+    }
+
+    #[test]
+    fn an_incomplete_response_reports_truncation() {
+        let events = json!([{ "type": "response.incomplete", "response": {
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" },
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        }}]);
+        assert!(parse_reply(&events).unwrap().is_truncated());
     }
 
     #[test]

@@ -974,18 +974,26 @@ fn round_summary(
     let mut out = Rich::default();
     out.push(Tone::Heading, format!("round {} ", outcome.round));
     let (Some(index), Some((report, previous))) = (outcome.selected, kept) else {
-        let best = outcome
+        match outcome
             .candidates
             .iter()
             .map(|candidate| candidate.score)
-            .fold(f64::NAN, f64::max);
-        out.push(Tone::Warn, "■ no candidate kept").push(
-            Tone::Dim,
-            format!(
-                " · best of {} scored {best:.2} · harness unchanged",
-                outcome.candidates.len()
-            ),
-        );
+            .reduce(f64::max)
+        {
+            Some(best) => {
+                out.push(Tone::Warn, "■ no candidate kept").push(
+                    Tone::Dim,
+                    format!(
+                        " · best of {} scored {best:.2} · harness unchanged",
+                        outcome.candidates.len()
+                    ),
+                );
+            }
+            None => {
+                out.push(Tone::Warn, "■ no candidate proposed")
+                    .push(Tone::Dim, " · proposer returned none · harness unchanged");
+            }
+        }
         return out;
     };
     let delta = report.score - previous;
@@ -1647,4 +1655,45 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_sim::{CandidateOutcome, RoundOutcome};
+
+    fn outcome(candidates: Vec<CandidateOutcome>) -> RoundOutcome {
+        RoundOutcome {
+            v: 1,
+            run_id: RunId::parse("run-1700000000000-a1b2c3").unwrap(),
+            round: 2,
+            selected: None,
+            attempt: None,
+            sim_changed: false,
+            candidates,
+            eval_reports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_empty_candidate_round_says_so_instead_of_nan() {
+        let text = round_summary(&outcome(Vec::new()), None, None).text();
+        assert!(text.contains("no candidate proposed"));
+        assert!(!text.contains("NaN"));
+    }
+
+    #[test]
+    fn a_rejected_candidate_round_reports_the_best_score() {
+        let candidate = CandidateOutcome {
+            index: 0,
+            manifest_path: String::new(),
+            harness_path: String::new(),
+            score: 50.0,
+            passed: 3,
+            total: 6,
+            files_changed: 1,
+        };
+        let text = round_summary(&outcome(vec![candidate]), None, None).text();
+        assert!(text.contains("best of 1 scored 50.00"));
+    }
 }

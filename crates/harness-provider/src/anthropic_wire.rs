@@ -59,6 +59,10 @@ pub fn parse_reply(body: &Value) -> Result<ModelReply, String> {
     Ok(ModelReply {
         text: text.trim().to_string(),
         tool_calls: calls,
+        finish_reason: body
+            .pointer("/stop_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         tokens_in: tokens(body.pointer("/usage/input_tokens")),
         tokens_out: tokens(body.pointer("/usage/output_tokens")),
     })
@@ -100,6 +104,7 @@ mod tests {
     #[test]
     fn parses_text_tool_use_and_usage() {
         let body = json!({
+            "stop_reason": "max_tokens",
             "content": [
                 { "type": "text", "text": "I will look. " },
                 { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "x" } },
@@ -108,6 +113,7 @@ mod tests {
             "usage": { "input_tokens": 21, "output_tokens": 9 }
         });
         let reply = parse_reply(&body).unwrap();
+        assert!(reply.is_truncated());
         assert_eq!(reply.text, "I will look. Done.");
         assert_eq!(
             reply.tool_calls,

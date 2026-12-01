@@ -47,6 +47,10 @@ pub fn parse_reply(body: &Value) -> Result<ModelReply, String> {
     Ok(ModelReply {
         text: text.trim().to_string(),
         tool_calls: calls,
+        finish_reason: body
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         tokens_in: tokens(body.pointer("/usageMetadata/promptTokenCount")),
         tokens_out: tokens(body.pointer("/usageMetadata/candidatesTokenCount")),
     })
@@ -83,6 +87,7 @@ mod tests {
     fn parses_function_call_and_usage() {
         let body = json!({
             "candidates": [{
+                "finishReason": "MAX_TOKENS",
                 "content": {
                     "parts": [
                         { "text": "looking" },
@@ -93,6 +98,7 @@ mod tests {
             "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 13 }
         });
         let reply = parse_reply(&body).unwrap();
+        assert!(reply.is_truncated());
         assert_eq!(reply.text, "looking");
         assert_eq!(
             reply.tool_calls,
