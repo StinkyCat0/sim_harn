@@ -59,6 +59,7 @@ extern "C" {
     fn gtk_paned_pack1(paned: *mut c_void, child: *mut c_void, resize: c_int, shrink: c_int);
     fn gtk_paned_pack2(paned: *mut c_void, child: *mut c_void, resize: c_int, shrink: c_int);
     fn gtk_paned_set_position(paned: *mut c_void, position: c_int);
+    fn gtk_paned_get_position(paned: *mut c_void) -> c_int;
     fn gtk_accel_group_new() -> *mut c_void;
     fn gtk_window_add_accel_group(window: *mut c_void, accel_group: *mut c_void);
     fn gtk_widget_add_accelerator(
@@ -79,6 +80,7 @@ extern "C" {
     );
     fn gtk_button_new_with_label(label: *const c_char) -> *mut c_void;
     fn gtk_button_set_label(button: *mut c_void, label: *const c_char);
+    fn gtk_button_set_alignment(button: *mut c_void, xalign: f32, yalign: f32);
     fn gtk_label_new(label: *const c_char) -> *mut c_void;
     fn gtk_label_set_text(label: *mut c_void, text: *const c_char);
     fn gtk_label_set_line_wrap(label: *mut c_void, wrap: c_int);
@@ -226,6 +228,8 @@ struct App {
     chat_busy: bool,
     last_prompt: Option<String>,
     session: Option<String>,
+    session_generation: u64,
+    session_cost_usd: f64,
     runs_buffer: *mut c_void,
     runs_text: String,
     session_entry: *mut c_void,
@@ -241,9 +245,12 @@ struct App {
     activity_buffer: *mut c_void,
     activity_text: String,
     split_open: bool,
+    split_position: i32,
     rail: *mut c_void,
     rail_list: *mut c_void,
     rail_cards: Vec<*mut c_void>,
+    rail_collapse_button: *mut c_void,
+    chat_rail_button: *mut c_void,
     rail_open: bool,
 }
 
@@ -252,8 +259,12 @@ static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 enum Update {
     /// The worker stores the turn here; the GTK-thread idle callback takes it.
     Chat(Arc<Mutex<Option<Result<ChatDone, String>>>>),
-    /// Session id plus the rendered stored transcript, loaded off-thread.
-    Transcript(Result<(String, String), String>),
+    /// Session id plus the rendered stored transcript, loaded off-thread. The
+    /// generation lets the idle callback drop a load overtaken by a newer pick.
+    Transcript {
+        generation: u64,
+        result: Result<(String, String), String>,
+    },
     Progress(String),
     Runs(Result<String, String>),
     Sessions(Result<String, String>),
@@ -296,6 +307,8 @@ impl App {
             chat_busy: false,
             last_prompt: None,
             session: None,
+            session_generation: 0,
+            session_cost_usd: 0.0,
             runs_buffer: std::ptr::null_mut(),
             runs_text: String::new(),
             session_entry: std::ptr::null_mut(),
@@ -311,9 +324,12 @@ impl App {
             activity_buffer: std::ptr::null_mut(),
             activity_text: String::new(),
             split_open: false,
+            split_position: 0,
             rail: std::ptr::null_mut(),
             rail_list: std::ptr::null_mut(),
             rail_cards: Vec::new(),
+            rail_collapse_button: std::ptr::null_mut(),
+            chat_rail_button: std::ptr::null_mut(),
             rail_open: true,
         }
     }
@@ -510,14 +526,20 @@ unsafe fn set_split(app: &mut App) {
         gtk_widget_set_no_show_all(app.activity_pane, 0);
         gtk_widget_show_all(app.activity_pane);
         let width = gtk_widget_get_allocated_width(app.split);
-        if width > 0 {
-            gtk_paned_set_position(app.split, (width as f64 * 0.62) as c_int);
+        let position = if app.split_position > 0 {
+            app.split_position
+        } else if width > 0 {
+            (width as f64 * 0.62) as c_int
+        } else {
+            0
+        };
+        if position > 0 {
+            gtk_paned_set_position(app.split, position);
         }
-        set_chat_status(app, "split open · Shift+O to close");
     } else {
+        app.split_position = gtk_paned_get_position(app.split);
         gtk_widget_set_no_show_all(app.activity_pane, 1);
         gtk_widget_set_visible(app.activity_pane, 0);
-        set_chat_status(app, "split closed · Shift+O to open");
     }
 }
 
@@ -564,33 +586,52 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
     let result_slot: Arc<Mutex<Option<Result<ChatDone, String>>>> = Arc::new(Mutex::new(None));
     let worker_slot = Arc::clone(&result_slot);
     std::thread::spawn(move || {
-        let progress = Arc::new(|step: &StepRecord| {
-            let text = format!(
-                "turn {} · {} {}",
-                step.turn,
-                step.kind,
-                if step.label.is_empty() {
-                    "working…"
-                } else {
-                    step.label.as_str()
-                }
-            );
-            schedule(Update::Progress(text));
-        });
-        let options = ChatOptions {
-            model: true,
-            approved: Vec::new(),
-            cancel: Some(cancel),
-            on_step: Some(progress),
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let progress = Arc::new(|step: &StepRecord| {
+                let text = format!(
+                    "turn {} · {} {}",
+                    step.turn,
+                    step.kind,
+                    if step.label.is_empty() {
+                        "working…"
+                    } else {
+                        step.label.as_str()
+                    }
+                );
+                schedule(Update::Progress(text));
+            });
+            let options = ChatOptions {
+                model: true,
+                approved: Vec::new(),
+                cancel: Some(cancel),
+                on_step: Some(progress),
+            };
+            chat_once_with(&root, &prompt, session.as_deref(), None, options)
+                .map(chat_done)
+                .map_err(|error| error.to_string())
+        }));
+        let result = match outcome {
+            Ok(result) => result,
+            Err(payload) => Err(format!(
+                "chat worker panicked: {}",
+                panic_payload_message(payload.as_ref())
+            )),
         };
-        let result = chat_once_with(&root, &prompt, session.as_deref(), None, options)
-            .map(chat_done)
-            .map_err(|error| error.to_string());
         if let Ok(mut slot) = worker_slot.lock() {
             *slot = Some(result);
         }
         schedule(Update::Chat(worker_slot));
     });
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 unsafe extern "C" fn on_chat_stop(_button: *mut c_void, data: *mut c_void) {
@@ -765,6 +806,8 @@ unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.session = None;
+    app.session_generation = app.session_generation.wrapping_add(1);
+    app.session_cost_usd = 0.0;
     app.approval_session = None;
     set_approval_visible(app, false);
     if !app.approval_entry.is_null() {
@@ -816,6 +859,12 @@ unsafe extern "C" fn on_session_resume(_button: *mut c_void, data: *mut c_void) 
         return;
     }
     app.session = Some(id.clone());
+    app.session_generation = app.session_generation.wrapping_add(1);
+    app.approval_session = None;
+    set_approval_visible(app, false);
+    if !app.approval_entry.is_null() {
+        set_entry_text(app.approval_entry, "");
+    }
     set_chat_status(app, &format!("resuming session {id}; send the next prompt"));
     app.chat_append(&format!(
         "Resuming session {id}. The next prompt continues it.\n\n"
@@ -837,6 +886,8 @@ unsafe extern "C" fn on_session_pick(_button: *mut c_void, data: *mut c_void) {
     }
     let id = pick.id.clone();
     app.session = Some(id.clone());
+    app.session_generation = app.session_generation.wrapping_add(1);
+    let generation = app.session_generation;
     app.approval_session = None;
     set_approval_visible(app, false);
     if !app.approval_entry.is_null() {
@@ -848,7 +899,7 @@ unsafe extern "C" fn on_session_pick(_button: *mut c_void, data: *mut c_void) {
         let result = harness_daemon::chat::session_transcript(&root, &id)
             .map_err(|error| error.to_string())
             .map(|text| (id, text));
-        schedule(Update::Transcript(result));
+        schedule(Update::Transcript { generation, result });
     });
 }
 
@@ -937,6 +988,8 @@ unsafe fn build_session_card(app: &mut App, data: *mut c_void, id: &str) {
         one_line(summary.description.trim(), 36)
     };
     let title = gtk_button_new_with_label(cstring(&title_text).as_ptr());
+    style_widget(title, "card-title");
+    gtk_button_set_alignment(title, 0.5, 0.5);
     let pick = Box::into_raw(Box::new(SessionPick {
         app: data,
         id: id.to_string(),
@@ -981,7 +1034,7 @@ unsafe fn build_session_card(app: &mut App, data: *mut c_void, id: &str) {
         toggle as *mut c_void,
     );
 
-    gtk_box_pack_start(app.rail_list, card, 0, 0, 0);
+    gtk_box_pack_start(app.rail_list, card, 1, 1, 0);
     gtk_widget_show_all(card);
     app.rail_cards.push(card);
 }
@@ -1018,17 +1071,26 @@ unsafe fn set_rail(app: &mut App) {
     if app.rail_open {
         gtk_widget_set_no_show_all(app.rail, 0);
         gtk_widget_show_all(app.rail);
-        set_chat_status(app, "session bar open");
     } else {
         gtk_widget_set_no_show_all(app.rail, 1);
         gtk_widget_set_visible(app.rail, 0);
-        set_chat_status(app, "session bar hidden · Sessions to show");
     }
 }
 
 unsafe extern "C" fn on_toggle_rail(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     app.rail_open = !app.rail_open;
+    let state_label = if app.rail_open {
+        "Sessions ◂"
+    } else {
+        "Sessions ▸"
+    };
+    if !app.chat_rail_button.is_null() {
+        gtk_button_set_label(app.chat_rail_button, cstring(state_label).as_ptr());
+    }
+    if !app.rail_collapse_button.is_null() {
+        gtk_button_set_label(app.rail_collapse_button, cstring("◂").as_ptr());
+    }
     set_rail(app);
 }
 
@@ -1047,10 +1109,12 @@ unsafe extern "C" fn on_sim_load(_button: *mut c_void, data: *mut c_void) {
     }
     let root = app.root.clone();
     std::thread::spawn(move || {
-        let path = sim_ledger_path(&root, &requested);
-        let result = harness_sim::load_record(&path)
-            .map(|record| render_sim(&record, &path))
-            .map_err(|error| format!("{}: {error}", path.display()));
+        let result = match sim_ledger_path(&root, &requested) {
+            Ok(path) => harness_sim::load_record(&path)
+                .map(|record| render_sim(&record, &path))
+                .map_err(|error| format!("{}: {error}", path.display())),
+            Err(error) => Err(error),
+        };
         schedule(Update::Sim(result));
     });
 }
@@ -1186,14 +1250,16 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
             match result {
                 Some(Ok(done)) => {
                     app.session = Some(done.session_id.clone());
+                    app.session_cost_usd += done.estimated_cost_usd;
+                    let session_cost = app.session_cost_usd;
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "**sim_harn:** {reply}\n\n---\n_{} · {reason} · turns {} · tools {} · {} ms · {} in / {} out · ~${:.4}_{}\n_run {} · session {}_\n\n",
+                        "**sim_harn:** {reply}\n\n---\n_{} · {reason} · turns {} · tools {} · {} ms · {} in / {} out · ~${:.4} · session ~${:.4}_{}\n_run {} · session {}_\n\n",
                         done.status.clone(),
                         done.turns, done.tool_calls, done.duration_ms,
                         done.tokens_in, done.tokens_out,
-                        done.estimated_cost_usd,
+                        done.estimated_cost_usd, session_cost,
                         if done.approvals_required > 0 {
                             format!(" · {} approval(s): enter a prefix below", done.approvals_required)
                         } else {
@@ -1265,20 +1331,26 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                 }
             }
         }
-        Update::Transcript(result) => match result {
-            Ok((id, text)) => {
-                app.session = Some(id.clone());
-                set_buffer_text(app.chat_history, "");
-                app.chat_append(&format!("**Resumed session** `{id}`\n\n"));
-                app.chat_append(&text);
-                set_chat_status(app, &format!("session {id} loaded"));
-                app.activity_append(&format!("session {id} loaded"));
+        Update::Transcript { generation, result } => {
+            if generation != app.session_generation {
+                return G_SOURCE_REMOVE;
             }
-            Err(message) => {
-                set_chat_status(app, &format!("cannot load session: {message}"));
-                app.activity_append(&format!("session load failed: {message}"));
+            match result {
+                Ok((id, text)) => {
+                    app.session = Some(id.clone());
+                    set_buffer_text(app.chat_history, "");
+                    app.chat_append(&format!("**Resumed session** `{id}`\n\n"));
+                    app.chat_append(&text);
+                    set_chat_status(app, &format!("session {id} loaded"));
+                    app.activity_append(&format!("session {id} loaded"));
+                }
+                Err(message) => {
+                    app.session = None;
+                    set_chat_status(app, &format!("cannot load session: {message}"));
+                    app.activity_append(&format!("session load failed: {message}"));
+                }
             }
-        },
+        }
         Update::Progress(text) => {
             app.activity_append(&format!("· {text}"));
             set_chat_status(app, &text);
@@ -1452,24 +1524,45 @@ fn load_runs(root: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn sim_ledger_path(root: &Path, requested: &str) -> PathBuf {
-    let path = Path::new(requested);
-    if path.is_absolute() || requested.ends_with(".json") || requested.contains('/') {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        }
-    } else {
-        root.join(".sim_harn")
-            .join("sim")
-            .join(format!("{requested}.json"))
+fn sim_ledger_path(root: &Path, requested: &str) -> Result<PathBuf, String> {
+    let id = requested.trim();
+    let valid = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    if !valid {
+        return Err(format!(
+            "invalid SIM ledger id `{requested}`: expected ASCII letters, digits, `-` or `_`"
+        ));
     }
+    Ok(root
+        .join(".sim_harn")
+        .join("sim")
+        .join(format!("{id}.json")))
 }
 
 fn render_sim(record: &SimRecord, path: &Path) -> String {
     use std::fmt::Write;
+    let interactive = record
+        .problems
+        .iter()
+        .flat_map(|p| p.attempts.iter())
+        .any(|attempt| {
+            attempt.domain.eq_ignore_ascii_case("interactive")
+                || attempt
+                    .provenance
+                    .domain
+                    .eq_ignore_ascii_case("interactive")
+        });
     let mut out = String::new();
+    if interactive {
+        let _ = writeln!(
+            out,
+            "SESSION LEDGER — tool-step counts, not harness evidence; improve/run_round refuse this domain.\n"
+        );
+    }
     let _ = writeln!(out, "SIM ledger {}", path.display());
     let _ = writeln!(
         out,
@@ -1595,32 +1688,35 @@ unsafe fn install_css() {
     let css = r#"
 window { background-color: transparent; color: #e5e7eb; }
 box#shell { padding: 14px; }
-notebook { background-color: rgba(9, 14, 28, 0.55); border-radius: 18px; padding: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
-notebook header { background-color: rgba(15, 23, 42, 0.55); border-bottom: 1px solid rgba(148, 163, 184, 0.18); border-radius: 14px 14px 0 0; }
-notebook tab { padding: 9px 18px; color: rgba(148, 163, 184, 0.9); font-weight: 600; border-radius: 10px; }
+notebook { background-color: rgba(9, 14, 28, 0.55); border-radius: 6px; padding: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+notebook header { background-color: rgba(15, 23, 42, 0.55); border-bottom: 1px solid rgba(148, 163, 184, 0.18); border-radius: 4px 4px 0 0; }
+notebook tab { padding: 9px 18px; color: rgba(148, 163, 184, 0.9); font-weight: 600; border-radius: 4px; }
 notebook tab:checked { color: #5eead4; box-shadow: inset 0 -2px 0 #14b8a6; }
 notebook tab:hover { color: #cbd5e1; }
-button { padding: 7px 14px; border-radius: 10px; border: 1px solid rgba(148, 163, 184, 0.22); background-image: none; background-color: rgba(30, 41, 59, 0.55); color: #e2e8f0; }
+button { padding: 7px 14px; border-radius: 4px; border: 1px solid rgba(148, 163, 184, 0.22); background-image: none; background-color: rgba(30, 41, 59, 0.55); color: #e2e8f0; }
 button:hover { background-color: rgba(51, 65, 85, 0.7); }
 button:disabled { color: rgba(148, 163, 184, 0.5); background-color: rgba(15, 23, 42, 0.4); border-color: rgba(148, 163, 184, 0.12); }
 button:active { background-color: rgba(15, 118, 110, 0.85); color: #f0fdfa; }
-entry { background-color: rgba(30, 41, 59, 0.45); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 10px; padding: 7px 10px; }
+entry { background-color: rgba(30, 41, 59, 0.45); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 4px; padding: 7px 10px; }
 entry:focus { border-color: #14b8a6; }
 scrolledwindow, viewport { background-color: transparent; }
-textview text { background-color: rgba(8, 13, 26, 0.72); color: #e2e8f0; border-radius: 12px; }
+textview text { background-color: rgba(8, 13, 26, 0.72); color: #e2e8f0; border-radius: 3px; }
 textview#chat { padding: 10px 12px; }
-textview#chat text { font-size: 13.5px; background-color: rgba(8, 13, 26, 0.55); border-radius: 14px; color: #e5e7eb; }
+textview#chat text { font-size: 13.5px; background-color: rgba(8, 13, 26, 0.55); border-radius: 5px; color: #e5e7eb; }
 label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
 label#subtitle { color: rgba(148, 163, 184, 0.85); font-size: 12px; }
 label#status { color: rgba(148, 163, 184, 0.9); font-family: monospace; font-size: 12px; }
-box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 14px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
-box#rail { background-color: rgba(10, 16, 30, 0.5); border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 16px; padding: 12px; }
+box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 4px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+box#rail { background-color: #05070a; background-image: linear-gradient(180deg, rgba(16, 20, 28, 0.96), rgba(3, 5, 8, 0.99)); border: 1px solid rgba(148, 163, 184, 0.10); border-radius: 5px; padding: 8px; }
 label#rail-title { font-weight: 800; font-size: 13px; color: #e2e8f0; }
-box#session-card { background-color: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 12px; padding: 8px; }
-button#disclosure { padding: 0 6px; min-width: 0; min-height: 0; font-size: 11px; color: rgba(148, 163, 184, 0.9); background-color: transparent; background-image: none; border: 1px solid transparent; box-shadow: none; }
+box#session-card { background-color: rgba(6, 8, 12, 0.94); border: none; border-bottom: 1px solid rgba(148, 163, 184, 0.10); border-radius: 3px; padding: 9px 10px; }
+button#card-title { font-weight: 650; font-size: 12.5px; padding: 4px 6px; background-color: transparent; background-image: none; border: none; border-radius: 3px; box-shadow: none; }
+button#card-title:hover { background-color: rgba(51, 65, 85, 0.35); }
+button#card-title:active { background-color: rgba(15, 118, 110, 0.55); }
+button#disclosure { padding: 0 4px; min-width: 0; min-height: 0; font-size: 11px; color: rgba(148, 163, 184, 0.9); background-color: transparent; background-image: none; border: 1px solid transparent; border-radius: 3px; box-shadow: none; }
 button#disclosure:hover { background-color: rgba(51, 65, 85, 0.6); }
 label#card-detail { font-size: 11px; color: rgba(148, 163, 184, 0.78); }
-scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 6px; }
+scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 3px; }
 "#;
     let provider = gtk_css_provider_new();
     if provider.is_null() {
@@ -1688,7 +1784,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let rail_new = gtk_button_new_with_label(cstring("New chat").as_ptr());
     gtk_box_pack_start(rail, rail_new, 0, 0, 0);
     let rail_scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
-    let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
     gtk_box_pack_start(chat_split, rail, 0, 0, 0);
@@ -1700,7 +1796,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
 
     let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     let chat_entry = gtk_entry_new();
-    let chat_rail = gtk_button_new_with_label(cstring("Sessions").as_ptr());
+    let chat_rail = gtk_button_new_with_label(cstring("Sessions ◂").as_ptr());
     let chat_new = gtk_button_new_with_label(cstring("New").as_ptr());
     let chat_send = gtk_button_new_with_label(cstring("Send").as_ptr());
     let chat_stop = gtk_button_new_with_label(cstring("Stop").as_ptr());
@@ -1831,6 +1927,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.provider_buffer = provider_buffer;
     app.rail = rail;
     app.rail_list = rail_list;
+    app.rail_collapse_button = rail_collapse;
+    app.chat_rail_button = chat_rail;
 
     let intro = chat_intro(&app.root);
     app.chat_append(&intro);
