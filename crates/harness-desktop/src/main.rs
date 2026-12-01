@@ -35,6 +35,9 @@ const G_SOURCE_CONTINUE: c_int = 1;
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
 const GTK_POLICY_AUTOMATIC: c_int = 1;
 const GTK_POLICY_NEVER: c_int = 2;
+const GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT: c_int = 3;
+const GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP: c_int = 4;
+const RAIL_ZIP_MS: u32 = 220;
 
 /// Opaque `GtkTextIter`: GTK3's struct is far smaller, but the FFI only needs
 /// a suitably aligned scratch area that the library may fill in place.
@@ -152,6 +155,10 @@ extern "C" {
     fn gtk_widget_set_size_request(widget: *mut c_void, width: c_int, height: c_int);
     fn gtk_widget_get_allocated_width(widget: *mut c_void) -> c_int;
     fn gtk_widget_get_allocated_height(widget: *mut c_void) -> c_int;
+    fn gtk_revealer_new() -> *mut c_void;
+    fn gtk_revealer_set_transition_type(revealer: *mut c_void, transition: c_int);
+    fn gtk_revealer_set_transition_duration(revealer: *mut c_void, duration: c_uint);
+    fn gtk_revealer_set_reveal_child(revealer: *mut c_void, reveal: c_int);
     fn gtk_widget_queue_draw(widget: *mut c_void);
     fn gtk_css_provider_new() -> *mut c_void;
     fn gtk_css_provider_load_from_data(
@@ -251,6 +258,11 @@ struct App {
     split_position: i32,
     rail_list: *mut c_void,
     rail_cards: Vec<*mut c_void>,
+    rail_reveal_h: *mut c_void,
+    rail_reveal_v: *mut c_void,
+    rail_strip: *mut c_void,
+    /// 0 open, 1 closing, 2 closed, 3 opening. Gates clicks mid-flight.
+    rail_phase: u8,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -326,6 +338,10 @@ impl App {
             split_position: 0,
             rail_list: std::ptr::null_mut(),
             rail_cards: Vec::new(),
+            rail_reveal_h: std::ptr::null_mut(),
+            rail_reveal_v: std::ptr::null_mut(),
+            rail_strip: std::ptr::null_mut(),
+            rail_phase: 0,
         }
     }
 
@@ -1064,6 +1080,62 @@ unsafe extern "C" fn on_rail_refresh(_button: *mut c_void, data: *mut c_void) {
     rebuild_rail(app, data);
 }
 
+/// Zips the rail away: right-to-left first, then bottom-to-top, leaving a
+/// thin strip at the top that can be clicked to bring it back.
+unsafe fn close_rail(app: &mut App) {
+    if app.rail_phase != 0 {
+        return;
+    }
+    app.rail_phase = 1;
+    gtk_revealer_set_reveal_child(app.rail_reveal_h, 0);
+    g_timeout_add(RAIL_ZIP_MS + 20, Some(on_rail_step), std::ptr::null_mut());
+}
+
+/// Reverses the zip: the rail grows downward out of the strip, then slides
+/// in from the right to restore its width.
+unsafe fn open_rail(app: &mut App) {
+    if app.rail_phase != 2 {
+        return;
+    }
+    app.rail_phase = 3;
+    gtk_widget_set_visible(app.rail_strip, 0);
+    gtk_revealer_set_reveal_child(app.rail_reveal_v, 1);
+    g_timeout_add(RAIL_ZIP_MS + 20, Some(on_rail_step), std::ptr::null_mut());
+}
+
+/// Advances one step of the zip. Each timeout source removes itself; the
+/// phase gate in `close_rail`/`open_rail` keeps a second click from stacking
+/// timers mid-animation.
+unsafe extern "C" fn on_rail_step(_data: *mut c_void) -> c_int {
+    let app_ptr = APP.load(Ordering::SeqCst);
+    if app_ptr.is_null() {
+        return G_SOURCE_REMOVE;
+    }
+    let app = &mut *app_ptr;
+    match app.rail_phase {
+        1 => {
+            gtk_revealer_set_reveal_child(app.rail_reveal_v, 0);
+            gtk_widget_set_no_show_all(app.rail_strip, 0);
+            gtk_widget_show_all(app.rail_strip);
+            app.rail_phase = 2;
+        }
+        3 => {
+            gtk_revealer_set_reveal_child(app.rail_reveal_h, 1);
+            app.rail_phase = 0;
+        }
+        _ => {}
+    }
+    G_SOURCE_REMOVE
+}
+
+unsafe extern "C" fn on_rail_close(_button: *mut c_void, data: *mut c_void) {
+    close_rail(app_mut(data));
+}
+
+unsafe extern "C" fn on_rail_strip_clicked(_button: *mut c_void, data: *mut c_void) {
+    open_rail(app_mut(data));
+}
+
 unsafe extern "C" fn on_sim_load(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     let requested = entry_text(app.sim_entry).trim().to_string();
@@ -1682,6 +1754,9 @@ button#card-title:hover { background-color: rgba(51, 65, 85, 0.35); }
 button#card-title:active { background-color: rgba(15, 118, 110, 0.55); }
 button#disclosure { padding: 0 4px; min-width: 0; min-height: 0; font-size: 11px; color: rgba(148, 163, 184, 0.9); background-color: transparent; background-image: none; border: 1px solid transparent; border-radius: 3px; box-shadow: none; }
 button#disclosure:hover { background-color: rgba(51, 65, 85, 0.6); }
+button#rail-strip { min-height: 4px; padding: 0; margin: 0; background-color: rgba(148, 163, 184, 0.20); background-image: none; border: none; border-radius: 2px; box-shadow: none; }
+button#rail-strip:hover { background-color: rgba(148, 163, 184, 0.42); }
+button#rail-strip:active { background-color: rgba(94, 234, 212, 0.55); }
 label#card-detail { font-size: 11px; color: rgba(148, 163, 184, 0.78); }
 scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 3px; }
 "#;
@@ -1735,6 +1810,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_paned_pack1(paned, notebook, 1, 0);
 
     // Persistent session rail on the left: header controls plus glass cards.
+    // It lives in a vertical column whose top row is a 4px strip; two
+    // revealers zip the rail away horizontally then vertically and reverse.
     let rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     style_widget(rail, "rail");
     gtk_widget_set_size_request(rail, 220, -1);
@@ -1742,8 +1819,11 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let rail_title = gtk_label_new(cstring("Sessions").as_ptr());
     style_widget(rail_title, "rail-title");
     let rail_refresh = gtk_button_new_with_label(cstring("Refresh").as_ptr());
+    let rail_close = gtk_button_new_with_label(cstring("✕").as_ptr());
+    style_widget(rail_close, "disclosure");
     gtk_box_pack_start(rail_header, rail_title, 1, 1, 0);
     gtk_box_pack_start(rail_header, rail_refresh, 0, 0, 0);
+    gtk_box_pack_start(rail_header, rail_close, 0, 0, 0);
     let rail_head = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     style_widget(rail_head, "rail-head");
     gtk_box_pack_start(rail_head, rail_header, 0, 0, 0);
@@ -1756,7 +1836,28 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
-    gtk_box_pack_start(body, rail, 0, 1, 0);
+
+    let rail_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_size_request(rail_col, 220, -1);
+    let rail_strip = gtk_button_new_with_label(cstring("").as_ptr());
+    style_widget(rail_strip, "rail-strip");
+    gtk_widget_set_size_request(rail_strip, -1, 4);
+    gtk_widget_set_no_show_all(rail_strip, 1);
+    gtk_widget_set_visible(rail_strip, 0);
+    gtk_box_pack_start(rail_col, rail_strip, 0, 1, 0);
+
+    let rail_reveal_h = gtk_revealer_new();
+    gtk_revealer_set_transition_type(rail_reveal_h, GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT);
+    gtk_revealer_set_transition_duration(rail_reveal_h, RAIL_ZIP_MS);
+    let rail_reveal_v = gtk_revealer_new();
+    gtk_revealer_set_transition_type(rail_reveal_v, GTK_REVEALER_TRANSITION_TYPE_SLIDE_UP);
+    gtk_revealer_set_transition_duration(rail_reveal_v, RAIL_ZIP_MS);
+    gtk_container_add(rail_reveal_h, rail);
+    gtk_container_add(rail_reveal_v, rail_reveal_h);
+    gtk_revealer_set_reveal_child(rail_reveal_h, 1);
+    gtk_revealer_set_reveal_child(rail_reveal_v, 1);
+    gtk_box_pack_start(rail_col, rail_reveal_v, 1, 1, 0);
+    gtk_box_pack_start(body, rail_col, 0, 1, 0);
 
     gtk_box_pack_start(body, paned, 1, 1, 0);
 
@@ -1895,6 +1996,9 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
     app.rail_list = rail_list;
+    app.rail_reveal_h = rail_reveal_h;
+    app.rail_reveal_v = rail_reveal_v;
+    app.rail_strip = rail_strip;
 
     let intro = chat_intro(&app.root);
     app.chat_append(&intro);
@@ -1906,6 +2010,13 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     connect(chat_new, "clicked", on_chat_new as *const (), data);
     connect(rail_new, "clicked", on_chat_new as *const (), data);
     connect(rail_refresh, "clicked", on_rail_refresh as *const (), data);
+    connect(rail_close, "clicked", on_rail_close as *const (), data);
+    connect(
+        rail_strip,
+        "clicked",
+        on_rail_strip_clicked as *const (),
+        data,
+    );
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
     connect(
         sessions_refresh,
