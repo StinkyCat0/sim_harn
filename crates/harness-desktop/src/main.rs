@@ -288,9 +288,10 @@ fn project_root() -> PathBuf {
 
 fn chat_intro(root: &Path) -> String {
     format!(
-        "sim_harn desktop — project root: {}\n\
+        "## sim_harn desktop\n\n\
+         Project root: `{}`\n\n\
          Prompts run the full harness loop (context, tools, guard, sandbox) and\n\
-         persist the transcript under .sim_harn/sessions/.\n\n",
+         persist the transcript under `.sim_harn/sessions/`. Replies render Markdown.\n\n",
         root.display()
     )
 }
@@ -424,7 +425,7 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
     gtk_widget_set_sensitive(app.chat_stop, 1);
     set_entry_text(app.chat_entry, "");
     set_chat_status(app, "thinking…");
-    app.chat_append(&format!("You: {prompt}\n\n"));
+    app.chat_append(&format!("**You:** {prompt}\n\n"));
 
     let root = app.root.clone();
     let session = app.session.clone();
@@ -624,7 +625,7 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                     let reply = done.text.unwrap_or_else(|| "(no reply text)".into());
                     let reason = done.reason;
                     app.chat_append(&format!(
-                        "sim_harn: {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms · {} in / {} out tokens · ~${:.4}{}]\n[run {} · session {}]\n\n",
+                        "**sim_harn:** {reply}\n\n[status: {} · {} · turns {} · tool calls {} · steps {} · {} ms · {} in / {} out tokens · ~${:.4}{}]\n[run {} · session {}]\n\n",
                         done.status, reason, done.turns, done.tool_calls, done.steps,
                         done.duration_ms, done.tokens_in, done.tokens_out,
                         done.estimated_cost_usd,
