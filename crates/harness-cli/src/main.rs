@@ -685,6 +685,35 @@ fn problem_prefix(attempt: &harness_schema::AttemptId) -> Option<ProblemId> {
         .and_then(|(problem, _)| ProblemId::parse(problem).ok())
 }
 
+/// First unused round for a run: one past the largest round recorded either in
+/// the SIM ledger or in the run's `rounds/` directory. Continuing a run must
+/// not reuse numbers already present in either place.
+fn next_round(project_root: &Path, run_id: &RunId, sim_path: &Path) -> u32 {
+    let mut max_round = 0u32;
+    if let Ok(record) = harness_sim::load_record(sim_path) {
+        for problem in &record.problems {
+            for attempt in &problem.attempts {
+                max_round = max_round.max(attempt.round);
+            }
+        }
+    }
+    let rounds_dir = project_root
+        .join(".sim_harn")
+        .join("runs")
+        .join(run_id.as_str())
+        .join("rounds");
+    if let Ok(entries) = std::fs::read_dir(&rounds_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Ok(round) = name.parse::<u32>() {
+                    max_round = max_round.max(round);
+                }
+            }
+        }
+    }
+    max_round.saturating_add(1).max(1)
+}
+
 fn improve(args: &[String]) -> ExitCode {
     let Some(harness_raw) = flag(args, "--harness") else {
         eprintln!("sim_harn improve: --harness is required");
@@ -855,8 +884,14 @@ fn improve(args: &[String]) -> ExitCode {
 
     let mut base_harness = harness;
     let mut history: Vec<RoundSummary> = Vec::new();
-    for round in 1..=rounds {
-        progress.line(&heading(format!("round {round}/{rounds}")));
+    let start = next_round(&root, &run_id, &sim_path);
+    for round in start..start.saturating_add(rounds) {
+        let title = if start == 1 {
+            format!("round {round}/{rounds}")
+        } else {
+            format!("round {round}")
+        };
+        progress.line(&heading(title));
         let round_config = RoundConfig {
             project_root: root.clone(),
             run_id: run_id.clone(),
@@ -1695,5 +1730,121 @@ mod tests {
         };
         let text = round_summary(&outcome(vec![candidate]), None, None).text();
         assert!(text.contains("best of 1 scored 50.00"));
+    }
+
+    fn next_round_temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "sim-harn-next-round-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn next_round_run_id() -> RunId {
+        RunId::parse("run-1700000000000-a1b2c3").unwrap()
+    }
+
+    fn next_round_attempt(round: u32) -> serde_json::Value {
+        serde_json::json!({
+            "attemptId": format!("P1:a{round}"),
+            "round": round,
+            "sample": 0,
+            "accepted": true,
+            "backfilled": false,
+            "what": "tighten the stop rule",
+            "files": [],
+            "predicted": [],
+            "fixed": [],
+            "missed": [],
+            "passed": 1,
+            "total": 1,
+            "domain": "coding_source",
+            "provenance": {
+                "runId": "run-1700000000000-a1b2c3",
+                "domain": "coding_source",
+                "benchmark": "local_coding_v1",
+                "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+                "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "round": round
+            }
+        })
+    }
+
+    fn next_round_record(rounds: &[u32]) -> SimRecord {
+        let attempts: Vec<_> = rounds
+            .iter()
+            .map(|round| next_round_attempt(*round))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "nextId": rounds.len() as u32 + 1,
+            "aliases": {},
+            "problems": [{
+                "id": "P1",
+                "name": "premature completion",
+                "openedRound": 1,
+                "attempts": attempts,
+            }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn next_round_starts_at_one_for_empty_state() {
+        let root = next_round_temp_root("empty");
+        let run_id = next_round_run_id();
+        let sim_path = harness_sim::sim_path_for(&root, &run_id);
+        assert_eq!(next_round(&root, &run_id, &sim_path), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_round_follows_the_highest_ledger_attempt() {
+        let root = next_round_temp_root("ledger");
+        let run_id = next_round_run_id();
+        let sim_path = harness_sim::sim_path_for(&root, &run_id);
+        harness_sim::save_record(&sim_path, &next_round_record(&[1, 3])).unwrap();
+        assert_eq!(next_round(&root, &run_id, &sim_path), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_round_follows_the_highest_round_directory() {
+        let root = next_round_temp_root("directory");
+        let run_id = next_round_run_id();
+        let sim_path = harness_sim::sim_path_for(&root, &run_id);
+        std::fs::create_dir_all(
+            root.join(".sim_harn")
+                .join("runs")
+                .join(run_id.as_str())
+                .join("rounds")
+                .join("2"),
+        )
+        .unwrap();
+        assert_eq!(next_round(&root, &run_id, &sim_path), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_round_lets_the_directory_ahead_of_the_ledger_win() {
+        let root = next_round_temp_root("both");
+        let run_id = next_round_run_id();
+        let sim_path = harness_sim::sim_path_for(&root, &run_id);
+        harness_sim::save_record(&sim_path, &next_round_record(&[1])).unwrap();
+        std::fs::create_dir_all(
+            root.join(".sim_harn")
+                .join("runs")
+                .join(run_id.as_str())
+                .join("rounds")
+                .join("4"),
+        )
+        .unwrap();
+        assert_eq!(next_round(&root, &run_id, &sim_path), 5);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
