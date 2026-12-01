@@ -1234,12 +1234,13 @@ unsafe extern "C" fn on_background_draw(
         }
     }
 
-    // Sparkles drifting along Lissajous paths, twinkling gently.
-    for i in 0..32 {
+    // Sparkles drifting along Lissajous paths, biased into the top band so
+    // they lace across the header without crowding the text below.
+    for i in 0..48 {
         let phase = i as f64 * 0.618 * std::f64::consts::TAU;
         let speed = 0.6 + (i % 5) as f64 * 0.13;
-        let x = w * (0.5 + 0.44 * (t * 0.11 + phase).sin());
-        let y = h * (0.5 + 0.40 * (t * 0.09 + phase * 1.31).cos());
+        let x = w * (0.5 + 0.47 * (t * 0.11 + phase).sin());
+        let y = h * (0.02 + 0.34 * (0.5 + 0.5 * (t * 0.09 + phase * 1.31).cos()));
         let alpha = 0.10 + 0.35 * (0.5 + 0.5 * (t * speed + phase).sin());
         let radius = 1.2 + (i % 3) as f64 * 0.6;
 
@@ -1254,6 +1255,31 @@ unsafe extern "C" fn on_background_draw(
         cairo_new_path(cr);
 
         cairo_set_source_rgba(cr, 0.85, 0.98, 0.97, alpha);
+        cairo_arc(cr, x, y, radius, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+    }
+
+    // Six larger, slower twinkles in the top fifth keep that band alive.
+    for i in 0..6 {
+        let phase = i as f64 * 1.05 + 0.4;
+        let speed = 0.22 + (i % 3) as f64 * 0.07;
+        let x = w * (0.5 + 0.47 * (t * 0.07 + phase).sin());
+        let y = h * (0.02 + 0.16 * (0.5 + 0.5 * (t * 0.08 + phase * 1.7).cos()));
+        let alpha = (0.10 + 0.35 * (0.5 + 0.5 * (t * speed + phase).sin())) * 1.2;
+        let radius = (1.2 + (i % 3) as f64 * 0.6) * 1.4;
+
+        cairo_set_source_rgba(cr, 0.55, 0.85, 0.85, alpha * 0.25);
+        cairo_arc(cr, x, y, radius * 3.2, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+
+        cairo_set_source_rgba(cr, 0.65, 0.90, 0.90, alpha * 0.55);
+        cairo_arc(cr, x, y, radius * 1.8, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+
+        cairo_set_source_rgba(cr, 0.85, 0.98, 0.97, alpha.min(0.85));
         cairo_arc(cr, x, y, radius, 0.0, std::f64::consts::TAU);
         cairo_fill(cr);
         cairo_new_path(cr);
@@ -1754,9 +1780,9 @@ button#card-title:hover { background-color: rgba(51, 65, 85, 0.35); }
 button#card-title:active { background-color: rgba(15, 118, 110, 0.55); }
 button#disclosure { padding: 0 4px; min-width: 0; min-height: 0; font-size: 11px; color: rgba(148, 163, 184, 0.9); background-color: transparent; background-image: none; border: 1px solid transparent; border-radius: 3px; box-shadow: none; }
 button#disclosure:hover { background-color: rgba(51, 65, 85, 0.6); }
-button#rail-strip { min-height: 4px; padding: 0; margin: 0; background-color: rgba(148, 163, 184, 0.20); background-image: none; border: none; border-radius: 2px; box-shadow: none; }
+button#rail-strip { min-height: 4px; padding: 0; margin: 0; background-color: rgba(148, 163, 184, 0.22); background-image: none; border: none; border-radius: 0; box-shadow: none; }
 button#rail-strip:hover { background-color: rgba(148, 163, 184, 0.42); }
-button#rail-strip:active { background-color: rgba(94, 234, 212, 0.55); }
+button#rail-strip:active { background-color: rgba(94, 234, 212, 0.62); }
 label#card-detail { font-size: 11px; color: rgba(148, 163, 184, 0.78); }
 scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 3px; }
 "#;
@@ -1799,6 +1825,14 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(brand, split_button, 0, 0, 0);
     gtk_box_pack_start(shell, brand, 0, 0, 0);
 
+    // Thin strip left behind by the zip; full width just under the brand.
+    let rail_strip = gtk_button_new_with_label(cstring("").as_ptr());
+    style_widget(rail_strip, "rail-strip");
+    gtk_widget_set_size_request(rail_strip, -1, 4);
+    gtk_widget_set_no_show_all(rail_strip, 1);
+    gtk_widget_set_visible(rail_strip, 0);
+    gtk_box_pack_start(shell, rail_strip, 0, 1, 0);
+
     // Body: docked session rail on the left, notebook + Activity pane right.
     let body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     margins(body, 12);
@@ -1810,8 +1844,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_paned_pack1(paned, notebook, 1, 0);
 
     // Persistent session rail on the left: header controls plus glass cards.
-    // It lives in a vertical column whose top row is a 4px strip; two
-    // revealers zip the rail away horizontally then vertically and reverse.
+    // Two revealers zip it away horizontally then vertically; the 4px strip
+    // under the brand is the reverse affordance.
     let rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     style_widget(rail, "rail");
     gtk_widget_set_size_request(rail, 220, -1);
@@ -1837,15 +1871,9 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_container_add(rail_scroll, rail_list);
     gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
 
+    // Bare column: no fixed width, so once both revealers hide it shrinks to
+    // zero and the paned takes over the freed space.
     let rail_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_size_request(rail_col, 220, -1);
-    let rail_strip = gtk_button_new_with_label(cstring("").as_ptr());
-    style_widget(rail_strip, "rail-strip");
-    gtk_widget_set_size_request(rail_strip, -1, 4);
-    gtk_widget_set_no_show_all(rail_strip, 1);
-    gtk_widget_set_visible(rail_strip, 0);
-    gtk_box_pack_start(rail_col, rail_strip, 0, 1, 0);
-
     let rail_reveal_h = gtk_revealer_new();
     gtk_revealer_set_transition_type(rail_reveal_h, GTK_REVEALER_TRANSITION_TYPE_SLIDE_LEFT);
     gtk_revealer_set_transition_duration(rail_reveal_h, RAIL_ZIP_MS);
