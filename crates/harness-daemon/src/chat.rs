@@ -705,6 +705,118 @@ pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
     out
 }
 
+/// Byte cap for a rendered transcript. The desktop chat view only needs a
+/// readable tail; the session file stays the source of truth.
+const TRANSCRIPT_LIMIT: usize = 16 * 1024;
+
+/// Render a stored session as Markdown-ish chat text (capped, read-only).
+pub fn session_transcript(root: &Path, id: &str) -> Result<String, ChatError> {
+    let id = validate_session_id(id)?;
+    let session = read_session(root, &id)?;
+    Ok(render_transcript(&session.events))
+}
+
+fn render_transcript(events: &[LoggedEvent]) -> String {
+    let mut out = String::new();
+    for logged in events {
+        let Some(line) = transcript_line(&logged.event) else {
+            continue;
+        };
+        let separator = if out.is_empty() { 0 } else { 2 };
+        let remaining = TRANSCRIPT_LIMIT.saturating_sub(out.len() + separator);
+        if line.len() <= remaining {
+            if separator > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&line);
+            continue;
+        }
+        if remaining > 0 {
+            let mut cut = remaining.min(line.len());
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if separator > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&line[..cut]);
+        }
+        out.push_str("\n\n(transcript truncated)");
+        break;
+    }
+    out
+}
+
+fn transcript_line(event: &Event) -> Option<String> {
+    Some(match event {
+        Event::User { text } => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            format!("**You:** {text}")
+        }
+        Event::Assistant { text } => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            format!("**sim_harn:** {text}")
+        }
+        Event::ToolCall { name, input } => format!("`{name}` · {}", preview(input, 160)),
+        Event::ToolResult { text, .. } => {
+            format!("  ↳ {} · {}", result_status(text), preview(text, 240))
+        }
+        other => format!("· {}: {}", other.kind(), preview(other.text(), 160)),
+    })
+}
+
+/// Collapse whitespace and cut to `limit` characters, marking the cut.
+fn preview(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut gap = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if count >= limit {
+            out.push('…');
+            break;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Events store no explicit error flag, so recognise the failure line starts
+/// the tool dispatcher produces.
+fn result_status(text: &str) -> &'static str {
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .to_lowercase();
+    if head.starts_with("error")
+        || head.starts_with("failed")
+        || head.starts_with("denied")
+        || head.starts_with("invalid")
+        || head.starts_with("unknown tool")
+        || head.starts_with("timed out")
+    {
+        "fail"
+    } else {
+        "ok"
+    }
+}
+
 /// Grant a tool name or command prefix for the rest of the session. The grant
 /// is stored on the session and appended to `.sim_harn/approvals.jsonl`.
 fn lock_session(root: &Path, id: &str) -> Result<crate::lock::FileLock, ChatError> {
@@ -1019,6 +1131,80 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("custom-secret"), "{text}");
+    }
+
+    #[test]
+    fn session_transcript_renders_stored_events_and_caps_output() {
+        let root = temp_root("transcript");
+        let logged = |seq, event| LoggedEvent { seq, at: 0, event };
+        let session = ChatSession {
+            id: "s-transcript".into(),
+            updated_at: 1,
+            events: vec![
+                logged(
+                    0,
+                    Event::User {
+                        text: "hello".into(),
+                    },
+                ),
+                logged(
+                    1,
+                    Event::ToolCall {
+                        name: "read".into(),
+                        input: "{\"path\": \"README.md\"}".into(),
+                    },
+                ),
+                logged(
+                    2,
+                    Event::ToolResult {
+                        name: "read".into(),
+                        text: "hi".into(),
+                    },
+                ),
+                logged(
+                    3,
+                    Event::Assistant {
+                        text: "done".into(),
+                    },
+                ),
+                logged(
+                    4,
+                    Event::Scratchpad {
+                        text: "note".into(),
+                    },
+                ),
+            ],
+            grants: Vec::new(),
+            snapshot: None,
+        };
+        write_session(&root, &session).unwrap();
+        assert_eq!(
+            session_transcript(&root, "s-transcript").unwrap(),
+            "**You:** hello\n\n`read` · {\"path\": \"README.md\"}\n\n  ↳ ok · hi\n\n**sim_harn:** done\n\n· scratchpad: note"
+        );
+        assert!(session_transcript(&root, "../escape").is_err());
+
+        let huge = ChatSession {
+            id: "s-huge".into(),
+            updated_at: 2,
+            grants: Vec::new(),
+            snapshot: None,
+            events: vec![logged(
+                0,
+                Event::Assistant {
+                    text: "x".repeat(TRANSCRIPT_LIMIT + 100),
+                },
+            )],
+        };
+        write_session(&root, &huge).unwrap();
+        let text = session_transcript(&root, "s-huge").unwrap();
+        assert!(
+            text.ends_with("\n\n(transcript truncated)"),
+            "{}",
+            text.len()
+        );
+        assert!(text.len() <= TRANSCRIPT_LIMIT + 32, "{}", text.len());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
