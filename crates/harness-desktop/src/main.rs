@@ -15,6 +15,8 @@ use harness_daemon::{chat_once_with, ChatOptions, ChatOutcome};
 use harness_loop::StepRecord;
 use harness_schema::{RunManifest, SimRecord};
 
+mod render;
+
 // GTK/GLib enums and constants used by the calls below.
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
@@ -22,6 +24,11 @@ const GTK_ORIENTATION_VERTICAL: c_int = 1;
 const GTK_WRAP_WORD_CHAR: c_int = 3;
 const G_SOURCE_REMOVE: c_int = 0;
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
+
+/// Opaque `GtkTextIter`: GTK3's struct is far smaller, but the FFI only needs
+/// a suitably aligned scratch area that the library may fill in place.
+#[repr(C, align(16))]
+struct TextIter([u8; 512]);
 
 #[link(name = "gtk-3")]
 #[allow(dead_code)]
@@ -61,6 +68,30 @@ extern "C" {
     fn gtk_text_view_set_wrap_mode(view: *mut c_void, mode: c_int);
     fn gtk_text_view_set_monospace(view: *mut c_void, monospace: c_int);
     fn gtk_text_buffer_set_text(buffer: *mut c_void, text: *const c_char, len: c_int);
+    fn gtk_text_buffer_get_end_iter(buffer: *mut c_void, iter: *mut c_void);
+    fn gtk_text_buffer_insert_markup(
+        buffer: *mut c_void,
+        iter: *mut c_void,
+        markup: *const c_char,
+        len: c_int,
+    );
+    fn gtk_text_view_set_left_margin(view: *mut c_void, margin: c_int);
+    fn gtk_text_view_set_right_margin(view: *mut c_void, margin: c_int);
+    fn gtk_text_buffer_create_mark(
+        buffer: *mut c_void,
+        name: *const c_char,
+        where_: *mut c_void,
+        left_gravity: c_int,
+    ) -> *mut c_void;
+    fn gtk_text_buffer_move_mark(buffer: *mut c_void, mark: *mut c_void, where_: *mut c_void);
+    fn gtk_text_view_scroll_to_mark(
+        view: *mut c_void,
+        mark: *mut c_void,
+        within_margin: f64,
+        use_align: c_int,
+        xalign: f64,
+        yalign: f64,
+    );
     fn gtk_text_buffer_get_text(
         buffer: *mut c_void,
         start: *mut c_void,
@@ -126,6 +157,8 @@ struct App {
     root: PathBuf,
     window: *mut c_void,
     chat_history: *mut c_void,
+    chat_end_mark: *mut c_void,
+    chat_view: *mut c_void,
     chat_entry: *mut c_void,
     chat_send: *mut c_void,
     chat_stop: *mut c_void,
@@ -133,7 +166,6 @@ struct App {
     approval_entry: *mut c_void,
     approval_row: *mut c_void,
     chat_cancel: Arc<AtomicBool>,
-    chat_log: String,
     chat_busy: bool,
     last_prompt: Option<String>,
     session: Option<String>,
@@ -180,11 +212,12 @@ struct ChatDone {
 
 impl App {
     fn new(root: PathBuf) -> Self {
-        let chat_log = chat_intro(&root);
         Self {
             root,
             window: std::ptr::null_mut(),
             chat_history: std::ptr::null_mut(),
+            chat_end_mark: std::ptr::null_mut(),
+            chat_view: std::ptr::null_mut(),
             chat_entry: std::ptr::null_mut(),
             chat_send: std::ptr::null_mut(),
             chat_stop: std::ptr::null_mut(),
@@ -192,7 +225,6 @@ impl App {
             approval_entry: std::ptr::null_mut(),
             approval_row: std::ptr::null_mut(),
             chat_cancel: Arc::new(AtomicBool::new(false)),
-            chat_log,
             chat_busy: false,
             last_prompt: None,
             session: None,
@@ -210,9 +242,38 @@ impl App {
     }
 
     fn chat_append(&mut self, text: &str) {
-        self.chat_log.push_str(text);
+        if self.chat_history.is_null() {
+            return;
+        }
+        let markup = render::markdown_to_pango(text);
+        let encoded = cstring(&markup);
         unsafe {
-            set_buffer_text(self.chat_history, &self.chat_log);
+            let mut iter = TextIter([0u8; 512]);
+            gtk_text_buffer_get_end_iter(self.chat_history, iter.0.as_mut_ptr().cast());
+            gtk_text_buffer_insert_markup(
+                self.chat_history,
+                iter.0.as_mut_ptr().cast(),
+                encoded.as_ptr(),
+                -1,
+            );
+            if !self.chat_end_mark.is_null() {
+                gtk_text_buffer_get_end_iter(self.chat_history, iter.0.as_mut_ptr().cast());
+                gtk_text_buffer_move_mark(
+                    self.chat_history,
+                    self.chat_end_mark,
+                    iter.0.as_mut_ptr().cast(),
+                );
+                if !self.chat_view.is_null() {
+                    gtk_text_view_scroll_to_mark(
+                        self.chat_view,
+                        self.chat_end_mark,
+                        0.0,
+                        1,
+                        0.0,
+                        1.0,
+                    );
+                }
+            }
         }
     }
 }
@@ -287,6 +348,21 @@ unsafe fn text_area(text: &str) -> (*mut c_void, *mut c_void) {
     gtk_container_add(scroll, view);
     set_buffer_text(buffer, text);
     (scroll, buffer)
+}
+
+/// The chat view renders Pango markup, so it is proportional and padded rather
+/// than monospace. Returns `(scroll, view, buffer)`.
+unsafe fn chat_text_area() -> (*mut c_void, *mut c_void, *mut c_void) {
+    let view = gtk_text_view_new();
+    gtk_text_view_set_editable(view, 0);
+    gtk_text_view_set_cursor_visible(view, 0);
+    gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(view, 14);
+    gtk_text_view_set_right_margin(view, 14);
+    style_widget(view, "chat");
+    let scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
+    gtk_container_add(scroll, view);
+    (scroll, view, gtk_text_view_get_buffer(view))
 }
 
 unsafe fn tab_label(text: &str) -> *mut c_void {
@@ -432,8 +508,9 @@ unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
     }
     app.session = None;
     set_approval_visible(app, false);
-    app.chat_log = chat_intro(&app.root);
-    set_buffer_text(app.chat_history, &app.chat_log);
+    set_buffer_text(app.chat_history, "");
+    let intro = chat_intro(&app.root);
+    app.chat_append(&intro);
     set_chat_status(app, "new session");
 }
 
@@ -913,6 +990,12 @@ label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
 label#subtitle { color: #64748b; font-size: 12px; }
 label#status { color: #94a3b8; font-family: monospace; font-size: 12px; }
 box#brand { padding: 14px 18px 10px 18px; background-color: #0f172a; }
+textview#chat { padding: 10px 12px; }
+textview#chat text { font-size: 13.5px; color: #e5e7eb; }
+notebook tab:hover { color: #cbd5e1; }
+entry:focus { border-color: #14b8a6; }
+button:active { background-color: #0f766e; color: #f0fdfa; }
+scrollbar slider { background-color: #1e293b; border-radius: 6px; }
 "#;
     let provider = gtk_css_provider_new();
     if provider.is_null() {
@@ -958,7 +1041,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     // Chat ---------------------------------------------------------------
     let chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     margins(chat_page, 16);
-    let (chat_scroll, chat_buffer) = text_area(&app.chat_log);
+    let (chat_scroll, chat_view, chat_buffer) = chat_text_area();
     gtk_box_pack_start(chat_page, chat_scroll, 1, 1, 0);
 
     let chat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1046,6 +1129,19 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     // Wire state and signals. All later mutation goes through `data`.
     app.window = window;
     app.chat_history = chat_buffer;
+    app.chat_end_mark = if chat_buffer.is_null() {
+        std::ptr::null_mut()
+    } else {
+        let mut end = TextIter([0u8; 512]);
+        gtk_text_buffer_get_end_iter(chat_buffer, end.0.as_mut_ptr().cast());
+        gtk_text_buffer_create_mark(
+            chat_buffer,
+            cstring("chat-end").as_ptr(),
+            end.0.as_mut_ptr().cast(),
+            0,
+        )
+    };
+    app.chat_view = chat_view;
     app.chat_entry = chat_entry;
     app.chat_send = chat_send;
     app.chat_stop = chat_stop;
@@ -1058,6 +1154,9 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     app.sim_entry = sim_entry;
     app.sim_buffer = sim_buffer;
     app.provider_buffer = provider_buffer;
+
+    let intro = chat_intro(&app.root);
+    app.chat_append(&intro);
 
     connect(chat_send, "clicked", on_chat_send as *const (), data);
     connect(chat_stop, "clicked", on_chat_stop as *const (), data);
