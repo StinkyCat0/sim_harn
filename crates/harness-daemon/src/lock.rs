@@ -20,6 +20,8 @@ impl FileLock {
             .create(true)
             .read(true)
             .write(true)
+            // The lock file's contents are irrelevant; never truncate it.
+            .truncate(false)
             .open(path)?;
         let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if result != 0 {

@@ -14,7 +14,7 @@ pub mod trace_writer;
 pub mod turn_budget;
 pub mod verification;
 
-pub use agent_loop::{run_loop, RunContext};
+pub use agent_loop::{run_loop, RunContext, StepObserver};
 pub use policy::{ModelPolicy, Policy, PolicyAction, PolicyView, ScriptedPolicy};
 pub use run_report::{RunReport, SubRun};
 pub use step_kind::StepKind;

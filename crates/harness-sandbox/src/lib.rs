@@ -350,6 +350,40 @@ impl std::error::Error for SandboxError {}
 // Test support
 // ---------------------------------------------------------------------------
 
+/// Temporary workspace under the system temp dir, removed on drop.
+#[cfg(test)]
+pub(crate) struct TempWorkspace(PathBuf);
+
+#[cfg(test)]
+impl TempWorkspace {
+    pub(crate) fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "harness-sandbox-{tag}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp workspace");
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,39 +487,5 @@ mod tests {
         }
         let sandbox = Sandbox::with_backend(Config::new(tmp.path()), Backend::Restricted).unwrap();
         assert_eq!(sandbox.usage_bytes(), 5);
-    }
-}
-
-/// Temporary workspace under the system temp dir, removed on drop.
-#[cfg(test)]
-pub(crate) struct TempWorkspace(PathBuf);
-
-#[cfg(test)]
-impl TempWorkspace {
-    pub(crate) fn new(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "harness-sandbox-{tag}-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create temp workspace");
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

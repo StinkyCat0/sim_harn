@@ -1,7 +1,7 @@
 //! Attempt recording: predicted fixes are written before evaluation and
 //! compared with the observed pass set afterward.
 
-use harness_schema::{Attempt, CaseId};
+use harness_schema::CaseId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prediction {
@@ -22,8 +22,4 @@ pub fn check(predicted: &[CaseId], passed: &[CaseId]) -> Prediction {
         }
     }
     Prediction { fixed, missed }
-}
-
-pub fn attempts_of<'a>(attempts: &'a [Attempt]) -> &'a [Attempt] {
-    attempts
 }

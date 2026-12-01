@@ -749,7 +749,7 @@ fn load_runs(root: &Path) -> Result<String, String> {
             dir.display()
         ));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
     let mut out = format!("Runs in {} ({}):\n\n", dir.display(), rows.len());
     for (_, row) in rows {
         out.push_str(&row);

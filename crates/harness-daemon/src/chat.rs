@@ -11,7 +11,8 @@ use harness_artifact::{bundle_layout, digest_bundle, load as load_bundle, load_p
 use harness_core::{Config, Event, LoggedEvent, SystemClock};
 use harness_guard::{redact, redact_patterns, ApprovalLedger};
 use harness_loop::{
-    run_loop, ModelPolicy, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy, StepRecord,
+    run_loop, ModelPolicy, Policy, PolicyAction, RunContext, RunReport, ScriptedPolicy,
+    StepObserver, StepRecord,
 };
 use harness_provider::{resolve, ProviderKind};
 use harness_sandbox::{Config as SandboxConfig, Sandbox};
@@ -86,23 +87,13 @@ pub struct ChatOutcome {
 
 /// Per-turn knobs the HTTP layer and CLI pass through. `model=false` is for
 /// tests and demos; the CLI chat and UI always request a model turn.
+#[derive(Default)]
 pub struct ChatOptions {
     pub model: bool,
     /// Extra grants for this turn only, merged with the session's grants.
     pub approved: Vec<String>,
     pub cancel: Option<Arc<AtomicBool>>,
-    pub on_step: Option<Arc<dyn Fn(&StepRecord) + Send + Sync>>,
-}
-
-impl Default for ChatOptions {
-    fn default() -> Self {
-        Self {
-            model: false,
-            approved: Vec::new(),
-            cancel: None,
-            on_step: None,
-        }
-    }
+    pub on_step: Option<StepObserver>,
 }
 
 impl std::fmt::Debug for ChatOptions {
@@ -466,6 +457,8 @@ fn merged_grants(session_grants: &[String], extra: &[String]) -> Vec<String> {
 /// The session ledger uses the SIM record shape for work history: one problem
 /// per session, one attempt per turn. It is intentionally separate from the
 /// harness-editing SIM rounds; this domain is `interactive`.
+// The parameters are one ledger row; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn record_session_turn(
     root: &Path,
     session_id: &str,
@@ -708,7 +701,7 @@ pub fn list_sessions(root: &Path) -> Vec<SessionSummary> {
             has_snapshot: session.snapshot.is_some(),
         });
     }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
     out
 }
 

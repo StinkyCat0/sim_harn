@@ -13,6 +13,8 @@ fn input_schema(required: &[&str], properties: Value) -> Value {
     })
 }
 
+// The arguments are one catalog row, already ordered like the `ToolDescriptor` fields.
+#[allow(clippy::too_many_arguments)]
 fn descriptor(
     name: &str,
     title: &str,

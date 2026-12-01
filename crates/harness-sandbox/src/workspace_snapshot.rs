@@ -153,7 +153,7 @@ impl Sandbox {
                 bytes: manifest.files.iter().map(|f| f.size).sum(),
             });
         }
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.created_at));
         out
     }
 

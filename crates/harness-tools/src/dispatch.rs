@@ -262,7 +262,7 @@ impl BuiltinProvider {
                 started,
             );
         };
-        if let Err(errors) = validate_arguments(&descriptor, arguments) {
+        if let Err(errors) = validate_arguments(descriptor, arguments) {
             let detail = errors
                 .iter()
                 .map(|error| format!("{} at {}", error.keyword, error.pointer))

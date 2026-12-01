@@ -28,6 +28,9 @@ use crate::trace_writer::TraceWriter;
 use crate::turn_budget;
 use crate::verification::{self, Verification};
 
+/// Called with every step record as soon as it is appended.
+pub type StepObserver = Arc<dyn Fn(&StepRecord) + Send + Sync>;
+
 pub struct RunContext {
     pub run_id: RunId,
     pub domain: String,
@@ -53,7 +56,7 @@ pub struct RunContext {
     /// and immediately before each tool dispatch.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Invoked with every step record as soon as it is appended.
-    pub on_step: Option<Arc<dyn Fn(&StepRecord) + Send + Sync>>,
+    pub on_step: Option<StepObserver>,
 }
 
 impl RunContext {
