@@ -1901,6 +1901,7 @@ mod tests {
             sim_changed: false,
             candidates,
             eval_reports: Vec::new(),
+            verify: None,
         }
     }
 

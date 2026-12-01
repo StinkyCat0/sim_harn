@@ -25,7 +25,7 @@ pub use proposer::{
 pub use record_io::{load as load_record, save_atomic as save_record, RecordError};
 pub use round::{
     default_selector, run_round, CandidateOutcome, EvalSuiteEvaluator, Evaluator, RoundConfig,
-    RoundError, RoundEval, RoundOutcome,
+    RoundError, RoundEval, RoundOutcome, VerifyResult,
 };
 pub use scripted_proposer::ScriptedProposer;
 pub use selector::{CandidateScore, ModelSelector, RuleSelector, SelectContext, Selector};

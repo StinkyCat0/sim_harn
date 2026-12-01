@@ -11,7 +11,9 @@ use harness_schema::{
 
 use crate::continue_run::continue_run;
 use crate::proposer::{Candidate, Feedback};
-use crate::round::{now_ms, run_round, Evaluator, RoundConfig, RoundError, RoundEval};
+use crate::round::{
+    now_ms, run_round, Evaluator, RoundConfig, RoundError, RoundEval, VerifyResult,
+};
 use crate::scripted_proposer::ScriptedProposer;
 use crate::selector::RuleSelector;
 
@@ -279,6 +281,125 @@ fn a_candidate_that_regresses_a_passing_case_is_not_kept() {
     assert!(!outcome.sim_changed);
     assert!(outcome.attempt.is_none());
     assert!(!sim_path.exists(), "a rejected pick must not write the SIM");
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+/// Delegates `evaluate` to a `FixedEvaluator` and returns a chosen held-out
+/// verification result.
+struct VerifyingEvaluator {
+    inner: FixedEvaluator,
+    verify: Option<VerifyResult>,
+}
+
+impl Evaluator for VerifyingEvaluator {
+    fn evaluate(&self, harness: &Path, config: &RoundConfig) -> Result<RoundEval, RoundError> {
+        self.inner.evaluate(harness, config)
+    }
+
+    fn verify(
+        &self,
+        _harness: &Path,
+        _config: &RoundConfig,
+    ) -> Result<Option<VerifyResult>, RoundError> {
+        Ok(self.verify.clone())
+    }
+}
+
+fn verify_result(passed: Vec<CaseId>, regressed: Vec<CaseId>) -> VerifyResult {
+    VerifyResult {
+        eval: RoundEval {
+            score: 100.0,
+            passed: passed.len() as u32,
+            total: passed.len() as u32,
+            report_path: PathBuf::from("/tmp/fake-verify-report.json"),
+            created_at: now_ms(),
+            passed_cases: passed,
+            failed_cases: Vec::new(),
+        },
+        regressed,
+    }
+}
+
+#[test]
+fn a_verifier_regression_vetoes_the_selection_and_is_recorded() {
+    let project = temp_project("verify-regress");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+    let passing = CaseId::parse("edit_and_verify").unwrap();
+    let evaluator = VerifyingEvaluator {
+        inner: FixedEvaluator {
+            observed: Arc::new(AtomicI64::new(0)),
+            passed: vec![passing.clone()],
+        },
+        verify: Some(verify_result(Vec::new(), vec![passing])),
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, None);
+    assert!(!outcome.sim_changed);
+    assert!(outcome.attempt.is_none());
+    let verify = outcome.verify.expect("the verifier eval is recorded");
+    assert_eq!(verify.score, 100.0);
+    assert_eq!(
+        verify.report_path,
+        PathBuf::from("/tmp/fake-verify-report.json")
+    );
+    assert!(!sim_path.exists(), "a vetoed pick must not write the SIM");
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn a_clean_verification_keeps_the_candidate_and_records_the_eval() {
+    let project = temp_project("verify-clean");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+    let passing = CaseId::parse("edit_and_verify").unwrap();
+    let evaluator = VerifyingEvaluator {
+        inner: FixedEvaluator {
+            observed: Arc::new(AtomicI64::new(0)),
+            passed: vec![passing.clone()],
+        },
+        verify: Some(verify_result(vec![passing], Vec::new())),
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, Some(0));
+    assert!(outcome.sim_changed);
+    assert_eq!(outcome.attempt.as_ref().unwrap().as_str(), "P1:a1");
+    let verify = outcome.verify.expect("the verifier eval is recorded");
+    assert_eq!(
+        verify.report_path,
+        PathBuf::from("/tmp/fake-verify-report.json")
+    );
+    let sim = crate::record_io::load(&sim_path).unwrap();
+    assert_eq!(sim.problems[0].attempts.len(), 1);
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn the_default_verify_keeps_the_old_behavior() {
+    let project = temp_project("verify-default");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+    let evaluator = FixedEvaluator {
+        observed: Arc::new(AtomicI64::new(0)),
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+    let proposer = ScriptedProposer::new(vec![candidate("premature completion", None)]);
+
+    let outcome = run_round(&cfg, &proposer, &RuleSelector, &evaluator).unwrap();
+    assert_eq!(outcome.selected, Some(0));
+    assert!(outcome.sim_changed);
+    assert!(outcome.attempt.is_some());
+    assert_eq!(outcome.verify, None);
     std::fs::remove_dir_all(project).unwrap();
 }
 

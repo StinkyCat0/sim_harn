@@ -36,7 +36,8 @@ pub struct RoundConfig {
     pub k: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoundEval {
     pub score: f64,
     pub passed: u32,
@@ -47,8 +48,28 @@ pub struct RoundEval {
     pub failed_cases: Vec<CaseId>,
 }
 
+/// A held-out verification of one selected candidate: the verifier's eval and
+/// the previously passing cases it regressed. A non-empty `regressed` vetoes
+/// the selection, so the ledger keeps no attempt for the candidate.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResult {
+    pub eval: RoundEval,
+    pub regressed: Vec<CaseId>,
+}
+
 pub trait Evaluator {
     fn evaluate(&self, harness: &Path, config: &RoundConfig) -> Result<RoundEval, RoundError>;
+
+    /// Optional held-out check of the selected candidate. The default keeps
+    /// the old behavior: no verification.
+    fn verify(
+        &self,
+        _harness: &Path,
+        _config: &RoundConfig,
+    ) -> Result<Option<VerifyResult>, RoundError> {
+        Ok(None)
+    }
 }
 
 /// The deterministic evaluator: it proves the round machinery, manifest
@@ -112,6 +133,7 @@ pub struct RoundOutcome {
     pub sim_changed: bool,
     pub candidates: Vec<CandidateOutcome>,
     pub eval_reports: Vec<String>,
+    pub verify: Option<RoundEval>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +226,7 @@ pub fn run_round(
                 sim_changed: false,
                 candidates: Vec::new(),
                 eval_reports: Vec::new(),
+                verify: None,
             },
         );
     }
@@ -279,7 +302,23 @@ pub fn run_round(
         candidates: scores.clone(),
         baseline: config.baseline_score,
     });
-    let selected = picked.filter(|index| keeps(&scores, *index, config.baseline_score));
+    let mut selected = picked.filter(|index| keeps(&scores, *index, config.baseline_score));
+
+    // The optional held-out verifier runs after every candidate's manifest is
+    // durable and before any attempt is appended. A regression vetoes the
+    // selection, but the verifier's eval is still recorded in the outcome.
+    let mut verify: Option<RoundEval> = None;
+    if let Some(index) = selected {
+        if index < candidates.len() {
+            let verify_harness = candidates_dir.join(index.to_string()).join("harness");
+            if let Some(result) = evaluator.verify(&verify_harness, config)? {
+                if !result.regressed.is_empty() {
+                    selected = None;
+                }
+                verify = Some(result.eval);
+            }
+        }
+    }
 
     let mut attempt = None;
     let mut sim_changed = false;
@@ -344,6 +383,7 @@ pub fn run_round(
                 .iter()
                 .map(|eval| eval.report_path.display().to_string())
                 .collect(),
+            verify,
         },
     )
 }
