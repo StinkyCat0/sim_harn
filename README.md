@@ -639,7 +639,7 @@ fixtures/v1/       valid and per-keyword invalid fixtures
 evals/             cases/, splits/{evolve,heldout}.json
 prompts/           proposer.md (App. D.2 verbatim)
 ui/                index.html, app.js, style.css, icon.svg
-docs/              00 architecture, 09 SIM, 11 build/verification
+docs/              00 architecture, 09 SIM, 11 build/verification, 12 SIM audit, 13 model portability
 tools/             pack-deps.sh, unpack-deps.sh
 xtask via crates/xtask   narrated stages
 ```
