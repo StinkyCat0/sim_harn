@@ -162,6 +162,25 @@ fn the_layers_compose_end_to_end() {
     let printed = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(printed.contains(digest.as_str()), "{printed}");
 
+    // 1b. improve refuses to fit the verifier; no provider is needed.
+    let output = Command::new(bin)
+        .current_dir(&project)
+        .args([
+            "improve",
+            "--harness",
+            "harness/coding-default",
+            "--split",
+            "heldOut",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("heldOut is the verifier"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     // 2. two scripted runs with schema-valid, monotone traces
     let mut run_ids = Vec::new();
     for _ in 0..2 {

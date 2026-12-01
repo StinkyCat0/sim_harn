@@ -51,8 +51,8 @@ USAGE
                [--split none|evolve|heldOut] [--workspace <dir>]
   sim_harn eval --split evolve|heldOut [--policy scripted|model] [--harness <path>] [--repeat <n>]
   sim_harn improve --harness <path> [--rounds <n>] [--k <n>]
-                   [--split evolve|heldOut] [--selector model|rule]
-                   [--run <runId>] [--sim <path>]
+                   [--max-sessions <n>] [--split evolve]
+                   [--selector model|rule] [--run <runId>] [--sim <path>]
   sim_harn inspect <runId>
   sim_harn sim show <runId>
   sim_harn sim continue --from <runId> --harness <path> --domain <domain>
@@ -733,11 +733,32 @@ fn improve(args: &[String]) -> ExitCode {
             return ExitCode::from(USING_USAGE);
         }
     };
+    let max_sessions: Option<u64> = match flag(args, "--max-sessions") {
+        Some(raw) => match raw.parse() {
+            Ok(max) if max >= 1 => Some(max),
+            _ => {
+                eprintln!("sim_harn improve: --max-sessions must be a positive integer");
+                return ExitCode::from(USING_USAGE);
+            }
+        },
+        None if args.iter().any(|arg| arg.as_str() == "--max-sessions") => {
+            eprintln!("sim_harn improve: --max-sessions must be a positive integer");
+            return ExitCode::from(USING_USAGE);
+        }
+        None => None,
+    };
+    // `improve` evolves a harness from feedback; heldOut is the verifier and
+    // must never feed the optimizer.
     let split = match flag(args, "--split").unwrap_or("evolve") {
         "evolve" => SplitName::Evolve,
-        "heldOut" | "heldout" => SplitName::HeldOut,
+        "heldOut" | "heldout" => {
+            eprintln!(
+                "sim_harn improve: heldOut is the verifier, not the optimizer; run a round on evolve, then verify with `sim_harn eval --split heldOut --policy model --harness <kept>`"
+            );
+            return ExitCode::from(USING_USAGE);
+        }
         other => {
-            eprintln!("sim_harn improve: unknown split `{other}` (evolve, heldOut)");
+            eprintln!("sim_harn improve: unknown split `{other}` (evolve)");
             return ExitCode::from(USING_USAGE);
         }
     };
@@ -750,6 +771,26 @@ fn improve(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(code) => return code,
     };
+    // The split manifest is the deterministic case set the baseline and every
+    // candidate run come from, so the plan can be capped before the baseline
+    // (and before any provider call). Model runs drop mechanism-only cases,
+    // which makes this count an upper bound: "at most".
+    if let Some(max) = max_sessions {
+        let cases = match harness_eval::split::load(&root, split) {
+            Ok(cases) => cases.len() as u64,
+            Err(error) => {
+                eprintln!("sim_harn improve: {error}");
+                return ExitCode::from(RUN_FAILED);
+            }
+        };
+        let planned = cases * (1 + rounds as u64 * k as u64);
+        if planned > max {
+            eprintln!(
+                "sim_harn improve: plan needs at most {planned} sessions, --max-sessions is {max}; nothing was proposed"
+            );
+            return ExitCode::from(RUN_FAILED);
+        }
+    }
     let harness = PathBuf::from(harness_raw);
 
     // Fail early when the chosen harness cannot be executed. `load_profile`
@@ -843,6 +884,13 @@ fn improve(args: &[String]) -> ExitCode {
         }
     }
 
+    let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
+    // Resuming a run rewrites its manifest; keep the lineage the first write
+    // recorded rather than orphaning the run from its parent.
+    let parent_run_id = std::fs::read_to_string(run_dir.join("manifest.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<RunManifest>(&text).ok())
+        .and_then(|manifest| manifest.parent_run_id);
     let manifest = RunManifest {
         v: 1,
         run_id: run_id.clone(),
@@ -855,10 +903,9 @@ fn improve(args: &[String]) -> ExitCode {
         harness_digest: digest,
         budget: Budget::default(),
         workspace_root: root.display().to_string(),
-        parent_run_id: None,
+        parent_run_id,
         sim_path: Some(sim_path.display().to_string()),
     };
-    let run_dir = root.join(".sim_harn").join("runs").join(run_id.as_str());
     if let Err(error) = write_manifest(&run_dir, &manifest) {
         eprintln!("sim_harn improve: {error}");
         return ExitCode::from(RUN_FAILED);
@@ -1216,7 +1263,7 @@ fn format_sim(sim: &SimRecord) -> String {
         for attempt in &problem.attempts {
             let _ = writeln!(
                 out,
-                "  {} round={} sample={} accepted={} passed={}/{}{}{}",
+                "  {} round={} sample={} accepted={} passed={}/{}{}{} domain={} policy={}/{}",
                 attempt.attempt_id,
                 attempt.round,
                 attempt.sample,
@@ -1242,7 +1289,10 @@ fn format_sim(sim: &SimRecord) -> String {
                             .map(|c| c.as_str())
                             .collect::<Vec<_>>()
                     )
-                }
+                },
+                attempt.domain,
+                attempt.provenance.policy.provider,
+                attempt.provenance.policy.model
             );
         }
     }
