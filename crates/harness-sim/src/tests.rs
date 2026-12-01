@@ -354,3 +354,62 @@ fn a_chat_session_ledger_is_refused_before_candidate_work() {
     );
     std::fs::remove_dir_all(project).unwrap();
 }
+
+#[test]
+fn a_second_ledger_lock_on_the_same_path_is_refused_until_the_first_drops() {
+    let project = temp_project("ledger-lock");
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+
+    let first = crate::record_io::LedgerLock::acquire(&sim_path).unwrap();
+    let err = crate::record_io::LedgerLock::acquire(&sim_path).unwrap_err();
+    assert!(
+        err.to_string().contains("busy"),
+        "expected a busy ledger error, got {err}"
+    );
+    assert!(
+        project.join(".sim_harn/sim/sim.lock").exists(),
+        "the lock file is derived from the ledger path"
+    );
+
+    drop(first);
+    let _second = crate::record_io::LedgerLock::acquire(&sim_path).unwrap();
+    std::fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn a_round_refuses_a_ledger_another_holder_locks() {
+    let project = temp_project("round-lock");
+    let id = BundleId::parse("coding-default").unwrap();
+    harness_artifact::bundle_layout::init_bundle(&project, &id, "coding_source").unwrap();
+    let sim_path = project.join(".sim_harn/sim/sim.json");
+    let cfg = config(&project, sim_path.clone(), 1);
+    let evaluator = FixedEvaluator {
+        observed: Arc::new(AtomicI64::new(0)),
+        passed: vec![CaseId::parse("edit_and_verify").unwrap()],
+    };
+
+    let held = crate::record_io::LedgerLock::acquire(&sim_path).unwrap();
+    let err = run_round(
+        &cfg,
+        &ScriptedProposer::new(vec![candidate("premature completion", None)]),
+        &RuleSelector,
+        &evaluator,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, RoundError::Record(message) if message.contains("busy")),
+        "expected a busy ledger error, got {err:?}"
+    );
+
+    let round_dir = project
+        .join(".sim_harn/runs")
+        .join(cfg.run_id.to_string())
+        .join("rounds/1");
+    assert!(
+        !round_dir.exists(),
+        "a refused round must not create candidate dirs"
+    );
+
+    drop(held);
+    std::fs::remove_dir_all(project).unwrap();
+}

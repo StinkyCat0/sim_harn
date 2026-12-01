@@ -2,6 +2,7 @@
 //! pointer, because a ledger you cannot locate an error in is a ledger you
 //! cannot trust.
 
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use harness_schema::{schema_document, validate, SimRecord};
@@ -42,6 +43,49 @@ impl std::error::Error for RecordError {}
 impl From<std::io::Error> for RecordError {
     fn from(error: std::io::Error) -> Self {
         RecordError::Io(error.to_string())
+    }
+}
+
+/// An exclusive advisory lock over one SIM ledger path. A round takes it
+/// before reading the ledger and holds it until the final write, so two rounds
+/// on the same ledger cannot interleave a read-modify-write.
+#[derive(Debug)]
+pub struct LedgerLock {
+    _file: std::fs::File,
+}
+
+impl LedgerLock {
+    pub fn acquire(sim_path: &Path) -> Result<Self, RecordError> {
+        let path = sim_path.with_extension("lock");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| RecordError::Io(format!("{}: {error}", path.display())))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(error.raw_os_error(), Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+            {
+                return Err(RecordError::Io(
+                    "ledger is busy (another round holds it)".into(),
+                ));
+            }
+            return Err(RecordError::Io(format!("{}: {error}", path.display())));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 

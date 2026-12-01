@@ -417,6 +417,7 @@ dependencies = [
  "harness-loop",
  "harness-provider",
  "harness-schema",
+ "libc",
  "serde",
  "serde_json",
 ]

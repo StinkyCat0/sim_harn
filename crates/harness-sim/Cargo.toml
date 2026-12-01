@@ -11,3 +11,4 @@ harness-loop = { path = "../harness-loop" }
 harness-provider = { path = "../harness-provider" }
 serde.workspace = true
 serde_json.workspace = true
+libc.workspace = true

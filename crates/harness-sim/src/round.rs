@@ -153,6 +153,10 @@ pub fn run_round(
     let round_dir = run_dir.join("rounds").join(config.round.to_string());
     let candidates_dir = round_dir.join("candidates");
 
+    // Serialize the ledger read-modify-write before touching the candidates.
+    let _ledger_lock = record_io::LedgerLock::acquire(&config.sim_path)
+        .map_err(|error| RoundError::Record(error.to_string()))?;
+
     let mut sim = if config.sim_path.exists() {
         record_io::load(&config.sim_path).map_err(|error| RoundError::Record(error.to_string()))?
     } else {
