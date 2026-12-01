@@ -446,10 +446,12 @@ Caveat: `EvalSuiteEvaluator` uses scripted policies, so it proves round
 ordering, selection, ledger writes, and reporting; it does not read the
 candidate harness and therefore cannot show that a prompt edit improved a model.
 That evidence comes from `sim_harn eval --policy model --harness <path>` and the
-model-backed `improve` path. `sim-lab/` is a separate project root with cases a
-strong model tends to miss without harness guidance (unread contributor docs,
-an example that passes while the test suite fails, scope discipline); its
-README walks through baseline, improve, and held-out comparison.
+model-backed `improve` path. `sim-lab/` is a separate project root for measuring
+that path end to end. Measured on this host on 2026-12-01 with `deepseek-chat`:
+the deliberately regressed `sim-lab/harness/lab-broken` prompt passed 3/12
+heldOut runs; the candidate kept by `improve` passed 12/12 on the same heldOut
+cases, while the `lab` saturation guard stayed at 12/12. `sim-lab/README.md`
+walks through the baseline, improve, and held-out comparison.
 
 ## Harness bundles
 
