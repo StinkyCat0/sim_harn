@@ -90,7 +90,6 @@ extern "C" {
         first_button_text: *const c_char,
         ...
     ) -> *mut c_void;
-    fn gtk_dialog_run(dialog: *mut c_void) -> c_int;
     fn gtk_dialog_get_content_area(dialog: *mut c_void) -> *mut c_void;
     fn gtk_widget_destroy(widget: *mut c_void);
     fn gtk_widget_grab_focus(widget: *mut c_void);
@@ -222,6 +221,7 @@ struct App {
     chat_status: *mut c_void,
     approval_entry: *mut c_void,
     approval_row: *mut c_void,
+    approval_session: Option<String>,
     chat_cancel: Arc<AtomicBool>,
     chat_busy: bool,
     last_prompt: Option<String>,
@@ -291,6 +291,7 @@ impl App {
             chat_status: std::ptr::null_mut(),
             approval_entry: std::ptr::null_mut(),
             approval_row: std::ptr::null_mut(),
+            approval_session: None,
             chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_busy: false,
             last_prompt: None,
@@ -526,7 +527,14 @@ unsafe extern "C" fn on_toggle_split(_button: *mut c_void, data: *mut c_void) {
     set_split(app);
 }
 
-unsafe extern "C" fn on_destroy(_window: *mut c_void, _data: *mut c_void) {
+unsafe extern "C" fn on_destroy(_window: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    app.window = std::ptr::null_mut();
+    app.approval_session = None;
+    set_approval_visible(app, false);
+    if !app.approval_entry.is_null() {
+        set_entry_text(app.approval_entry, "");
+    }
     gtk_main_quit();
 }
 
@@ -595,9 +603,18 @@ unsafe extern "C" fn on_chat_stop(_button: *mut c_void, data: *mut c_void) {
     app.activity_append("stop requested");
 }
 
-/// Grants `prefix` for the active session. Shared by the Approve button and the
-/// modal approval prompt; returns the number of grants written.
+/// Grants `prefix` for the active session, refusing when a pending approval was
+/// requested by a different session. Shared by the Approve button and the
+/// approval dialog; returns the number of grants written.
 unsafe fn grant_approval(app: &mut App, prefix: &str) -> Result<usize, String> {
+    if let Some(requested) = app.approval_session.clone() {
+        if app.session.as_deref() != Some(requested.as_str()) {
+            return Err(format!(
+                "approval belongs to session {requested}; current session is {}",
+                app.session.as_deref().unwrap_or("none")
+            ));
+        }
+    }
     let Some(session) = app.session.clone() else {
         return Err("no session to approve".into());
     };
@@ -608,6 +625,7 @@ unsafe fn grant_approval(app: &mut App, prefix: &str) -> Result<usize, String> {
     let grants = harness_daemon::chat::approve_session(&root, &session, prefix)
         .map_err(|error| error.to_string())?;
     let count = grants.len();
+    app.approval_session = None;
     if !app.approval_entry.is_null() {
         set_entry_text(app.approval_entry, "");
     }
@@ -626,14 +644,16 @@ unsafe extern "C" fn on_chat_approve(_button: *mut c_void, data: *mut c_void) {
         set_chat_status(app, "enter an approval prefix or tool name");
         return;
     }
+    app.approval_session = app.session.clone();
     if let Err(error) = grant_approval(app, &prefix) {
         set_chat_status(app, &format!("approval failed: {error}"));
     }
 }
 
-/// Shows a modal dialog naming the tool, reason and command for `pending`.
-/// `gtk_dialog_run` runs a nested loop inside the idle callback; the dialog is
-/// destroyed before the grant is attempted, so no borrow spans that loop.
+/// Shows a non-modal dialog naming the tool, reason and command for `pending`.
+/// The dialog owns an `ApprovalRequest` and grants from its `"response"`
+/// handler, so no nested loop runs inside the idle callback and no `&mut App`
+/// borrow spans a GTK event iteration.
 unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::PendingApproval) {
     if app.window.is_null() {
         return;
@@ -688,16 +708,54 @@ unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::Pen
             gtk_container_add(content, list);
         }
     }
+    let request = Box::into_raw(Box::new(ApprovalRequest {
+        app: app as *mut App as *mut c_void,
+        prefix,
+        session: app.session.clone(),
+    }));
+    connect(
+        dialog,
+        "response",
+        on_approval_response as *const (),
+        request as *mut c_void,
+    );
+    app.approval_session = app.session.clone();
     gtk_widget_show_all(dialog);
-    let response = gtk_dialog_run(dialog);
+}
+
+/// Boxed per-dialog state: the response handler reads it back, then grants
+/// only if the active session is still the one that requested the approval.
+struct ApprovalRequest {
+    app: *mut c_void,
+    prefix: String,
+    session: Option<String>,
+}
+
+unsafe extern "C" fn on_approval_response(dialog: *mut c_void, response: c_int, data: *mut c_void) {
+    let request = Box::from_raw(data as *mut ApprovalRequest);
     gtk_widget_destroy(dialog);
-    if response == GTK_RESPONSE_ACCEPT {
-        match grant_approval(app, &prefix) {
-            Ok(_) => app.chat_append(&format!("**Approved:** `{prefix}`\n\n")),
-            Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
-        }
-    } else {
+    let app = app_mut(request.app);
+    if app.window.is_null() {
+        return;
+    }
+    if response != GTK_RESPONSE_ACCEPT {
         set_chat_status(app, "approval cancelled");
+        return;
+    }
+    if app.session != request.session {
+        set_chat_status(
+            app,
+            &format!(
+                "approval belongs to session {}; current session is {}",
+                request.session.as_deref().unwrap_or("none"),
+                app.session.as_deref().unwrap_or("none")
+            ),
+        );
+        return;
+    }
+    match grant_approval(app, &request.prefix) {
+        Ok(_) => app.chat_append(&format!("**Approved:** `{}`\n\n", request.prefix)),
+        Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
     }
 }
 
@@ -707,7 +765,11 @@ unsafe extern "C" fn on_chat_new(_button: *mut c_void, data: *mut c_void) {
         return;
     }
     app.session = None;
+    app.approval_session = None;
     set_approval_visible(app, false);
+    if !app.approval_entry.is_null() {
+        set_entry_text(app.approval_entry, "");
+    }
     set_buffer_text(app.chat_history, "");
     let intro = chat_intro(&app.root);
     app.chat_append(&intro);
@@ -775,7 +837,11 @@ unsafe extern "C" fn on_session_pick(_button: *mut c_void, data: *mut c_void) {
     }
     let id = pick.id.clone();
     app.session = Some(id.clone());
+    app.approval_session = None;
     set_approval_visible(app, false);
+    if !app.approval_entry.is_null() {
+        set_entry_text(app.approval_entry, "");
+    }
     set_chat_status(app, &format!("loading session {id}…"));
     let root = app.root.clone();
     std::thread::spawn(move || {
@@ -1109,7 +1175,8 @@ unsafe extern "C" fn on_frame(_data: *mut c_void) -> c_int {
 
 unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
     let update = Box::from_raw(data as *mut Update);
-    let app = &mut *APP.load(Ordering::SeqCst);
+    let app_ptr = APP.load(Ordering::SeqCst);
+    let app = &mut *app_ptr;
     match *update {
         Update::Chat(slot) => {
             let result = slot.lock().ok().and_then(|mut guard| guard.take());
@@ -1160,6 +1227,7 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                             );
                         }
                         set_approval_visible(app, true);
+                        app.approval_session = Some(done.session_id.clone());
                         prompt_approval(app, pending);
                         if !app.approval_entry.is_null() {
                             gtk_widget_grab_focus(app.approval_entry);
@@ -1185,6 +1253,7 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                             ),
                         );
                     }
+                    rebuild_rail(app, app_ptr as *mut c_void);
                 }
                 Some(Err(message)) => {
                     app.chat_append(&format!("error: {message}\n\n"));
@@ -1573,12 +1642,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_window_set_title(window, cstring("sim_harn — native harness").as_ptr());
     gtk_window_set_default_size(window, 1180, 820);
     connect(window, "draw", on_background_draw as *const (), data);
-    connect(
-        window,
-        "destroy",
-        on_destroy as *const (),
-        std::ptr::null_mut(),
-    );
+    connect(window, "destroy", on_destroy as *const (), data);
     g_timeout_add(33, Some(on_frame), std::ptr::null_mut());
     let accel_group = gtk_accel_group_new();
     gtk_window_add_accel_group(window, accel_group);
