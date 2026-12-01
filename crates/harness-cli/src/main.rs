@@ -770,6 +770,45 @@ fn next_round(project_root: &Path, run_id: &RunId, sim_path: &Path) -> u32 {
     max_round.saturating_add(1).max(1)
 }
 
+/// How many accepted rounds a resumed proposer is shown. Scores trend, so the
+/// recent tail is what a proposal should reason about; older rounds only add
+/// prompt weight.
+const MAX_HISTORY_ROUNDS: usize = 12;
+
+/// Rebuilds the proposer's round history from the SIM ledger so a resumed
+/// `--run`/`--sim` continues with the rounds already recorded instead of an
+/// empty history that re-proposes work SIM can see was done. Only accepted
+/// attempts are rounds the harness kept, matching the summaries `improve`
+/// pushes while it runs.
+fn history_from_record(record: &SimRecord) -> Vec<RoundSummary> {
+    let mut rounds: Vec<RoundSummary> = Vec::new();
+    for problem in &record.problems {
+        for attempt in &problem.attempts {
+            if !attempt.accepted {
+                continue;
+            }
+            rounds.push(RoundSummary {
+                round: attempt.round,
+                score: 100.0 * attempt.passed as f64 / attempt.total.max(1) as f64,
+                accepted: true,
+                problem: Some(problem.id.clone()),
+            });
+        }
+    }
+    // A stable sort keeps attempt order within a round, so the last write for
+    // a round wins the dedupe, as the during-run history would have it.
+    rounds.sort_by_key(|summary| summary.round);
+    let mut deduped: Vec<RoundSummary> = Vec::new();
+    for summary in rounds {
+        match deduped.last_mut() {
+            Some(last) if last.round == summary.round => *last = summary,
+            _ => deduped.push(summary),
+        }
+    }
+    let keep = deduped.len().saturating_sub(MAX_HISTORY_ROUNDS);
+    deduped.split_off(keep)
+}
+
 fn improve(args: &[String]) -> ExitCode {
     let Some(harness_raw) = flag(args, "--harness") else {
         eprintln!("sim_harn improve: --harness is required");
@@ -990,7 +1029,11 @@ fn improve(args: &[String]) -> ExitCode {
     };
 
     let mut base_harness = harness;
-    let mut history: Vec<RoundSummary> = Vec::new();
+    // The ledger exists at this point (created above when absent); a missing or
+    // unreadable one just starts the resumed history empty as before.
+    let mut history = harness_sim::load_record(&sim_path)
+        .map(|record| history_from_record(&record))
+        .unwrap_or_default();
     let start = next_round(&root, &run_id, &sim_path);
     for round in start..start.saturating_add(rounds) {
         let title = if start == 1 {
@@ -1354,6 +1397,47 @@ fn format_sim(sim: &SimRecord) -> String {
                 attempt.provenance.policy.provider,
                 attempt.provenance.policy.model
             );
+        }
+    }
+    // Cross-model evidence: every attempt's policy, benchmark, and domain in
+    // one deterministic view. BTreeMap keeps the keys sorted.
+    let mut policies: std::collections::BTreeMap<(String, String), (u32, u32, u32)> =
+        std::collections::BTreeMap::new();
+    let mut benchmarks: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut domains: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut attempts = 0u32;
+    for problem in &sim.problems {
+        for attempt in &problem.attempts {
+            attempts += 1;
+            let policy = (
+                attempt.provenance.policy.provider.clone(),
+                attempt.provenance.policy.model.clone(),
+            );
+            let entry = policies.entry(policy).or_insert((0, 0, 0));
+            entry.0 += 1;
+            entry.1 += attempt.passed;
+            entry.2 += attempt.total;
+            *benchmarks
+                .entry(attempt.provenance.benchmark.clone())
+                .or_insert(0) += 1;
+            *domains.entry(attempt.domain.clone()).or_insert(0) += 1;
+        }
+    }
+    if attempts > 0 {
+        let _ = writeln!(out, "by policy:");
+        for ((provider, model), (count, passed, total)) in &policies {
+            let _ = writeln!(
+                out,
+                "  {provider}/{model}  attempts {count} · passed {passed} · total {total}"
+            );
+        }
+        let _ = writeln!(out, "by benchmark:");
+        for (benchmark, count) in &benchmarks {
+            let _ = writeln!(out, "  {benchmark}  attempts {count}");
+        }
+        let _ = writeln!(out, "by domain:");
+        for (domain, count) in &domains {
+            let _ = writeln!(out, "  {domain}  attempts {count}");
         }
     }
     out
@@ -1956,5 +2040,105 @@ mod tests {
         .unwrap();
         assert_eq!(next_round(&root, &run_id, &sim_path), 5);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sim_record_with_attempts(attempts: &[(u32, u32, u32, bool)]) -> SimRecord {
+        let attempts: Vec<_> = attempts
+            .iter()
+            .enumerate()
+            .map(|(index, &(round, passed, total, accepted))| {
+                serde_json::json!({
+                    "attemptId": format!("P1:a{}", index + 1),
+                    "round": round,
+                    "sample": index,
+                    "accepted": accepted,
+                    "backfilled": false,
+                    "what": "tighten the stop rule",
+                    "files": [],
+                    "predicted": [],
+                    "fixed": [],
+                    "missed": [],
+                    "passed": passed,
+                    "total": total,
+                    "domain": "coding_source",
+                    "provenance": {
+                        "runId": "run-1700000000000-a1b2c3",
+                        "domain": "coding_source",
+                        "benchmark": "local_coding_v1",
+                        "policy": { "provider": "openai", "model": "gpt-4o-mini" },
+                        "harnessDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                        "round": round
+                    }
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "nextId": attempts.len() as u32 + 1,
+            "aliases": {},
+            "problems": [{
+                "id": "P1",
+                "name": "premature completion",
+                "openedRound": 1,
+                "attempts": attempts,
+            }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn history_from_record_keeps_accepted_rounds_sorted_and_deduped() {
+        let record = sim_record_with_attempts(&[
+            (3, 4, 4, true),
+            (1, 2, 4, true),
+            (2, 1, 4, true),
+            (2, 3, 4, true),
+            (3, 1, 4, false),
+        ]);
+        let history = history_from_record(&record);
+        assert_eq!(
+            history.iter().map(|s| s.round).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(history.iter().all(|s| s.accepted));
+        let problem = ProblemId::parse("P1").unwrap();
+        assert!(history.iter().all(|s| s.problem == Some(problem.clone())));
+        assert_eq!(history[0].score, 50.0);
+        // The later attempt in round 2 wins the dedupe.
+        assert_eq!(history[1].score, 75.0);
+        assert_eq!(history[2].score, 100.0);
+    }
+
+    #[test]
+    fn history_from_record_caps_to_the_last_twelve_rounds() {
+        let attempts: Vec<_> = (1..=14).map(|round| (round, 1, 1, true)).collect();
+        let history = history_from_record(&sim_record_with_attempts(&attempts));
+        assert_eq!(history.len(), 12);
+        assert_eq!(history.first().unwrap().round, 3);
+        assert_eq!(history.last().unwrap().round, 14);
+    }
+
+    #[test]
+    fn format_sim_aggregates_attempts_by_policy_benchmark_and_domain() {
+        let mut record = sim_record_with_attempts(&[(1, 1, 2, true), (2, 2, 2, true)]);
+        let mut second = record.problems[0].clone();
+        second.id = ProblemId::parse("P2").unwrap();
+        for attempt in &mut second.attempts {
+            attempt.domain = "coding_target".into();
+            attempt.provenance.policy.model = "gpt-4o".into();
+        }
+        record.problems.push(second);
+        let text = format_sim(&record);
+        let gpt4o = text
+            .find("openai/gpt-4o  attempts 2 · passed 3 · total 4")
+            .unwrap();
+        let gpt4o_mini = text
+            .find("openai/gpt-4o-mini  attempts 2 · passed 3 · total 4")
+            .unwrap();
+        assert!(gpt4o < gpt4o_mini);
+        assert!(text.contains("by benchmark:\n  local_coding_v1  attempts 4\n"));
+        assert!(
+            text.contains("by domain:\n  coding_source  attempts 2\n  coding_target  attempts 2\n")
+        );
     }
 }
