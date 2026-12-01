@@ -742,33 +742,81 @@ pub fn session_transcript(root: &Path, id: &str) -> Result<String, ChatError> {
 }
 
 fn render_transcript(events: &[LoggedEvent]) -> String {
-    let mut out = String::new();
-    for logged in events {
-        let Some(line) = transcript_line(&logged.event) else {
-            continue;
-        };
-        let separator = if out.is_empty() { 0 } else { 2 };
-        let remaining = TRANSCRIPT_LIMIT.saturating_sub(out.len() + separator);
-        if line.len() <= remaining {
-            if separator > 0 {
-                out.push_str("\n\n");
-            }
-            out.push_str(&line);
-            continue;
-        }
-        if remaining > 0 {
-            let mut cut = remaining.min(line.len());
-            while cut > 0 && !line.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            if separator > 0 {
-                out.push_str("\n\n");
-            }
-            out.push_str(&line[..cut]);
-        }
-        out.push_str("\n\n(transcript truncated)");
-        break;
+    const MARKER: &str = "_(older turns omitted)_";
+
+    let chunks: Vec<String> = events
+        .iter()
+        .filter_map(|logged| transcript_line(&logged.event))
+        .collect();
+    if chunks.is_empty() {
+        return String::new();
     }
+
+    // Walk backwards from the newest chunk, keeping as many whole chunks as
+    // fit in `budget`. Older chunks beyond that are dropped.
+    let (mut kept, overflowed) = fill_chunks(&chunks, TRANSCRIPT_LIMIT);
+    let mut marker = overflowed && chunks.len() > 1;
+    if marker {
+        // The omission marker shares the byte budget with the kept chunks.
+        (kept, _) = fill_chunks(&chunks, TRANSCRIPT_LIMIT - MARKER.len() - 2);
+        marker = true;
+    }
+
+    let mut out = String::new();
+    if marker {
+        out.push_str(MARKER);
+    }
+    if kept.is_empty() {
+        // The newest chunk alone exceeds the budget: keep its safe tail.
+        let newest = chunks.last().expect("chunks is non-empty");
+        let budget = TRANSCRIPT_LIMIT - if marker { MARKER.len() + 2 } else { 0 };
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&tail_within(newest, budget));
+    } else {
+        for chunk in kept.iter().rev() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+/// Collect the newest chunks, in newest-first order, that fit `budget` bytes.
+/// Returns the kept chunks and whether any older chunk was dropped.
+fn fill_chunks<'a>(chunks: &'a [String], budget: usize) -> (Vec<&'a str>, bool) {
+    let mut kept: Vec<&'a str> = Vec::new();
+    let mut used = 0usize;
+    let mut overflowed = false;
+    for chunk in chunks.iter().rev() {
+        let separator = if kept.is_empty() { 0 } else { 2 };
+        if used + separator + chunk.len() <= budget {
+            used += separator + chunk.len();
+            kept.push(chunk.as_str());
+        } else {
+            overflowed = true;
+            break;
+        }
+    }
+    (kept, overflowed)
+}
+
+/// Keep the tail of `text` within `budget` bytes without splitting a character.
+fn tail_within(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_string();
+    }
+    let keep = budget.saturating_sub('…'.len_utf8()).min(text.len());
+    let mut start = text.len() - keep;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut out = String::with_capacity('…'.len_utf8() + text.len() - start);
+    out.push('…');
+    out.push_str(&text[start..]);
     out
 }
 
@@ -1214,21 +1262,63 @@ mod tests {
             updated_at: 2,
             grants: Vec::new(),
             snapshot: None,
-            events: vec![logged(
-                0,
-                Event::Assistant {
-                    text: "x".repeat(TRANSCRIPT_LIMIT + 100),
-                },
-            )],
+            events: (0..64)
+                .map(|i| {
+                    logged(
+                        i,
+                        Event::Assistant {
+                            text: format!("turn {i:02} {}", "x".repeat(600)),
+                        },
+                    )
+                })
+                .collect(),
         };
         write_session(&root, &huge).unwrap();
         let text = session_transcript(&root, "s-huge").unwrap();
         assert!(
-            text.ends_with("\n\n(transcript truncated)"),
+            text.starts_with("_(older turns omitted)_\n\n"),
+            "{}",
+            &text[..text.len().min(64)]
+        );
+        assert!(text.contains("turn 63 "), "newest turn missing");
+        assert!(!text.contains("turn 00 "), "oldest turn should be dropped");
+        assert!(!text.contains("(transcript truncated)"));
+        assert!(text.len() <= TRANSCRIPT_LIMIT, "{}", text.len());
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+
+        // A newest chunk larger than the cap, with a multibyte payload whose
+        // cut lands mid-character: the tail must stay valid UTF-8.
+        let multibyte = ChatSession {
+            id: "s-multibyte".into(),
+            updated_at: 3,
+            grants: Vec::new(),
+            snapshot: None,
+            events: vec![
+                logged(
+                    0,
+                    Event::User {
+                        text: "oldest turn".into(),
+                    },
+                ),
+                logged(
+                    1,
+                    Event::Assistant {
+                        text: "é".repeat(TRANSCRIPT_LIMIT),
+                    },
+                ),
+            ],
+        };
+        write_session(&root, &multibyte).unwrap();
+        let text = session_transcript(&root, "s-multibyte").unwrap();
+        assert!(
+            text.starts_with("_(older turns omitted)_\n\n"),
             "{}",
             text.len()
         );
-        assert!(text.len() <= TRANSCRIPT_LIMIT + 32, "{}", text.len());
+        assert!(!text.contains("oldest turn"));
+        assert!(text.contains('é'));
+        assert!(text.len() <= TRANSCRIPT_LIMIT, "{}", text.len());
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
