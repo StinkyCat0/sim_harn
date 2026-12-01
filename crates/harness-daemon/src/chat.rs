@@ -372,6 +372,14 @@ pub fn chat_once_with(
         (Some(from), Some(to)) => sandbox.changed_files(from, to).unwrap_or_default(),
         _ => Vec::new(),
     };
+    // The after snapshot exists only to diff against the baseline. Keeping it
+    // would leak one snapshot per turn, so drop it now that the diff is done.
+    // ChatOutcome has no warnings/notes field (and this task must not change
+    // its shape), so only successful snapshots are recorded; a failed
+    // `snapshot()`/`changed_files` above is simply absent from the outcome.
+    if let Some(after) = snapshot_after.as_deref() {
+        let _ = sandbox.drop_snapshot(after);
+    }
     let stored_snapshot = snapshot_before
         .clone()
         .or_else(|| chat_session.snapshot.clone());
@@ -383,6 +391,15 @@ pub fn chat_once_with(
         stored_snapshot.as_deref(),
         &profile.redaction_patterns,
     )?;
+    // The session's undo point has been replaced: retire the snapshot it
+    // referred to before this turn, unless it is the one now stored (a failed
+    // before-snapshot keeps the old baseline). Dropping after `save_session`
+    // keeps the old baseline alive if persistence failed.
+    if let Some(old) = chat_session.snapshot.as_deref() {
+        if Some(old) != stored_snapshot.as_deref() {
+            let _ = sandbox.drop_snapshot(old);
+        }
+    }
     let sim_path = record_session_turn(
         root,
         &session_id,
@@ -1149,6 +1166,53 @@ mod tests {
         assert_eq!(restored, outcome.snapshot.clone().unwrap());
         assert_eq!(std::fs::read(root.join("notes.txt")).unwrap(), b"original");
         assert!(!root.join("made-during-run.txt").exists());
+
+        // Only the stored undo snapshot survives the turn: the `-after`
+        // snapshot used for the diff is gone.
+        let sandbox = Sandbox::new(SandboxConfig::new(&root)).unwrap();
+        let stored = outcome.snapshot.clone().unwrap();
+        let ids: Vec<String> = sandbox.snapshots().into_iter().map(|s| s.id).collect();
+        assert!(
+            ids.iter().all(|id| !id.ends_with("-after")),
+            "after snapshots survived: {ids:?}"
+        );
+        assert_eq!(ids, vec![stored.clone()]);
+
+        // A snapshot this turn did not create must survive cleanup.
+        let unrelated = sandbox.snapshot("unrelated").unwrap().id;
+
+        // A following turn replaces the stored undo point and drops the old
+        // one, so previous before-snapshots do not accumulate.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let next = chat_once_with(
+            &root,
+            "again",
+            Some(&outcome.session_id),
+            None,
+            ChatOptions {
+                model: false,
+                approved: Vec::new(),
+                cancel: None,
+                on_step: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.status, "completed", "{}", next.reason);
+        let stored_next = next.snapshot.clone().unwrap();
+        assert_ne!(stored_next, stored);
+        let mut ids: Vec<String> = sandbox.snapshots().into_iter().map(|s| s.id).collect();
+        assert!(
+            ids.iter().all(|id| !id.ends_with("-after")),
+            "after snapshots survived: {ids:?}"
+        );
+        ids.sort();
+        let mut expected = vec![stored_next.clone(), unrelated.clone()];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(
+            !ids.contains(&stored),
+            "previous undo snapshot was not dropped: {ids:?}"
+        );
 
         assert!(undo_session(&root, "s-no-snapshot").is_err());
         std::fs::remove_dir_all(root).unwrap();
