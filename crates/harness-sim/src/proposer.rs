@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use harness_schema::{CaseId, FileEdit, ProblemId, SimRecord};
+use harness_schema::{CaseId, FileEdit, PolicyRef, ProblemId, SimRecord};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,11 @@ pub struct ProposeContext<'a> {
     pub feedback: &'a Feedback,
     pub history: &'a [RoundSummary],
     pub k: usize,
+    /// The provider/model this round runs on, so SIM entries from another model
+    /// can be weighed as prior evidence rather than this model's result.
+    pub policy: &'a PolicyRef,
+    /// The benchmark this round evaluates, alongside `policy`.
+    pub benchmark: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

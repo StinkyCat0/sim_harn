@@ -16,7 +16,7 @@ pub struct ModelProposer {
 impl Proposer for ModelProposer {
     fn propose(&self, context: &ProposeContext<'_>) -> Result<Vec<Candidate>, ProposerError> {
         let config = proposal_config(&self.config);
-        let prompt = build_prompt(context)?;
+        let (prompt, _) = bounded_prompt(context, &config)?;
         let reply = harness_provider::complete(&config, &prompt, &[])
             .map_err(|error| ProposerError::new(error.to_string()))?;
         match parse_candidates(&reply.text) {
@@ -25,8 +25,9 @@ impl Proposer for ModelProposer {
                 // Models sometimes emit `null` for a required string or wrap the
                 // object in prose, and a long reply can be cut off at the token
                 // ceiling. One repair turn is cheaper than losing the round; the
-                // retry sees the exact contract error or a smaller ask.
-                let repair = repair_prompt(&prompt, &first, &reply);
+                // retry sees the exact contract error or a smaller ask. It is
+                // built from the already-bounded prompt, never from a fresh one.
+                let repair = bounded_repair(&prompt, &first, &reply, &config)?;
                 let repaired = harness_provider::complete(&config, &repair, &[])
                     .map_err(|error| ProposerError::new(error.to_string()))?;
                 parse_candidates(&repaired.text)
@@ -49,6 +50,15 @@ pub fn proposal_config(config: &ProviderConfig) -> ProviderConfig {
 /// Retry prompt: a truncated reply needs a smaller target, an invalid one needs
 /// the contract restated with the reply it produced.
 pub fn repair_prompt(prompt: &str, error: &ProposerError, reply: &ModelReply) -> String {
+    repair_prompt_inner(prompt, error, reply, true)
+}
+
+fn repair_prompt_inner(
+    prompt: &str,
+    error: &ProposerError,
+    reply: &ModelReply,
+    echo_reply: bool,
+) -> String {
     if reply.is_truncated() {
         format!(
             "{prompt}\n\n## Repair\n\nYour previous reply was cut off by the reply limit \
@@ -59,21 +69,41 @@ pub fn repair_prompt(prompt: &str, error: &ProposerError, reply: &ModelReply) ->
             reply.text.len()
         )
     } else {
-        format!(
+        let mut text = format!(
             "{prompt}\n\n## Repair\n\nYour previous reply was invalid: {error}\n\
              Return only the JSON object in the output contract. Every required string \
              (`newProblemName`, `rationale`, each `path` and `op`) must be a non-null \
              string. `citedProblemId` and `newProblemId` are either an existing id such \
-             as \"P1\" or null; never a placeholder like \"none\".\n\n\
-             Previous reply:\n{}",
-            reply.text
-        )
+             as \"P1\" or null; never a placeholder like \"none\"."
+        );
+        if echo_reply {
+            text.push_str("\n\nPrevious reply:\n");
+            text.push_str(&reply.text);
+        }
+        text
     }
 }
 
+/// How much optional context the prompt still carries. The variants are
+/// ordered from richest to smallest so the budget loop can try each in turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PromptTrim {
+    Full,
+    DropHistory,
+    DropFailureDetails,
+    CompactSim,
+}
+
 /// Assemble the proposer prompt: the contract, every editable harness file in
-/// full, the SIM, the latest feedback, and earlier rounds.
+/// full, the current setting, the SIM, the latest feedback, and earlier rounds.
 pub fn build_prompt(context: &ProposeContext<'_>) -> Result<String, ProposerError> {
+    let base = base_prompt(context)?;
+    append_context(base, context, PromptTrim::Full)
+}
+
+/// The invariable head of the prompt: contract, harness files, and the setting
+/// this round runs under. It does not change as optional context is dropped.
+fn base_prompt(context: &ProposeContext<'_>) -> Result<String, ProposerError> {
     let bundle = harness_artifact::load(context.harness).map_err(|error| {
         ProposerError::new(format!("load {}: {error}", context.harness.display()))
     })?;
@@ -83,23 +113,175 @@ pub fn build_prompt(context: &ProposeContext<'_>) -> Result<String, ProposerErro
     for path in &bundle.editable_surface {
         push_harness_file(&mut prompt, context.harness, path);
     }
+    prompt.push_str("\n## Current setting\n\n");
+    prompt.push_str(&format!(
+        "provider: {} · model: {} · benchmark: {}\n",
+        context.policy.provider, context.policy.model, context.benchmark
+    ));
+    prompt.push_str(
+        "Use this when weighing SIM entries: entries from other models/benchmarks are \
+         prior evidence, not this model's result.\n",
+    );
+    Ok(prompt)
+}
+
+/// Append the optional tail at the requested trim level.
+fn append_context(
+    mut prompt: String,
+    context: &ProposeContext<'_>,
+    trim: PromptTrim,
+) -> Result<String, ProposerError> {
     prompt.push_str("\n## Current SIM\n\n");
-    prompt.push_str(
-        &serde_json::to_string_pretty(context.sim)
-            .map_err(|error| ProposerError::new(error.to_string()))?,
-    );
+    if trim == PromptTrim::CompactSim {
+        let sim = compact_sim(context.sim);
+        prompt.push_str(
+            &serde_json::to_string_pretty(&sim)
+                .map_err(|error| ProposerError::new(error.to_string()))?,
+        );
+    } else {
+        prompt.push_str(
+            &serde_json::to_string_pretty(context.sim)
+                .map_err(|error| ProposerError::new(error.to_string()))?,
+        );
+    }
+
     prompt.push_str("\n\n## Latest feedback\n\n");
-    prompt.push_str(
-        &serde_json::to_string_pretty(context.feedback)
-            .map_err(|error| ProposerError::new(error.to_string()))?,
-    );
-    prompt.push_str("\n\n## Earlier rounds\n\n");
-    prompt.push_str(
-        &serde_json::to_string_pretty(context.history)
-            .map_err(|error| ProposerError::new(error.to_string()))?,
-    );
+    if trim >= PromptTrim::DropFailureDetails {
+        let mut feedback = context.feedback.clone();
+        feedback.failures.clear();
+        prompt.push_str(
+            &serde_json::to_string_pretty(&feedback)
+                .map_err(|error| ProposerError::new(error.to_string()))?,
+        );
+    } else {
+        prompt.push_str(
+            &serde_json::to_string_pretty(context.feedback)
+                .map_err(|error| ProposerError::new(error.to_string()))?,
+        );
+    }
+
+    if trim < PromptTrim::DropHistory {
+        prompt.push_str("\n\n## Earlier rounds\n\n");
+        prompt.push_str(
+            &serde_json::to_string_pretty(context.history)
+                .map_err(|error| ProposerError::new(error.to_string()))?,
+        );
+    }
     prompt.push_str(&format!("\n\nPropose at most {} candidates.\n", context.k));
     Ok(prompt)
+}
+
+/// The prompt budget is the window minus the reply ceiling; no tools are sent.
+/// Returns `(budget, window, reply)` in tokens, with a 256-token floor.
+fn prompt_budget(config: &ProviderConfig) -> (usize, u32, u32) {
+    let tool_tokens = 0u32;
+    let window = config.context_window;
+    let reply = config.max_tokens;
+    let budget = window
+        .saturating_sub(reply)
+        .saturating_sub(tool_tokens)
+        .max(256) as usize;
+    (budget, window, reply)
+}
+
+/// Conservative token estimate: four bytes per token, rounded up.
+fn estimate_tokens(prompt: &str) -> usize {
+    prompt.len().div_ceil(4)
+}
+
+/// Build the richest prompt that fits the budget, dropping optional context in
+/// a fixed order: history, failure details, then older SIM attempts.
+fn bounded_prompt(
+    context: &ProposeContext<'_>,
+    config: &ProviderConfig,
+) -> Result<(String, PromptTrim), ProposerError> {
+    let (budget, window, reply) = prompt_budget(config);
+    let base = base_prompt(context)?;
+    let mut last_estimate = 0;
+    for trim in [
+        PromptTrim::Full,
+        PromptTrim::DropHistory,
+        PromptTrim::DropFailureDetails,
+        PromptTrim::CompactSim,
+    ] {
+        let prompt = append_context(base.clone(), context, trim)?;
+        last_estimate = estimate_tokens(&prompt);
+        if last_estimate <= budget {
+            return Ok((prompt, trim));
+        }
+    }
+    Err(ProposerError::new(format!(
+        "prompt is ~{last_estimate} tokens after dropping history, failure details, and \
+         older SIM attempts; it exceeds the {budget}-token prompt budget \
+         (window {window}, reply {reply})"
+    )))
+}
+
+/// Keep the repair prompt inside the same budget as the first call. For an
+/// invalid reply the previous-reply echo is dropped first; a truncated reply
+/// already asks for one candidate and has no echo to drop.
+fn bounded_repair(
+    prompt: &str,
+    error: &ProposerError,
+    reply: &ModelReply,
+    config: &ProviderConfig,
+) -> Result<String, ProposerError> {
+    let (budget, window, reply_limit) = prompt_budget(config);
+    let repair = repair_prompt_inner(prompt, error, reply, true);
+    let estimate = estimate_tokens(&repair);
+    if estimate <= budget {
+        return Ok(repair);
+    }
+    if !reply.is_truncated() {
+        let compact = repair_prompt_inner(prompt, error, reply, false);
+        let compact_estimate = estimate_tokens(&compact);
+        if compact_estimate <= budget {
+            return Ok(compact);
+        }
+        return Err(ProposerError::new(format!(
+            "retry prompt is ~{compact_estimate} tokens even without the previous reply; \
+             it exceeds the {budget}-token prompt budget (window {window}, reply {reply_limit})"
+        )));
+    }
+    Err(ProposerError::new(format!(
+        "retry prompt is ~{estimate} tokens; it exceeds the {budget}-token prompt budget \
+         (window {window}, reply {reply_limit})"
+    )))
+}
+
+/// The last budget step: keep only the newest four attempts per problem and
+/// shorten their prose so the SIM stays as evidence without dominating.
+fn compact_sim(sim: &harness_schema::SimRecord) -> harness_schema::SimRecord {
+    let mut compact = sim.clone();
+    for problem in &mut compact.problems {
+        cap_text(&mut problem.name, 120);
+        let drop = problem.attempts.len().saturating_sub(4);
+        problem.attempts.drain(..drop);
+        for attempt in &mut problem.attempts {
+            cap_text(&mut attempt.what, 240);
+            for file in &mut attempt.files {
+                cap_text(file, 120);
+            }
+            cap_text(&mut attempt.domain, 64);
+            cap_text(&mut attempt.provenance.domain, 64);
+            cap_text(&mut attempt.provenance.benchmark, 120);
+            cap_text(&mut attempt.provenance.policy.provider, 64);
+            cap_text(&mut attempt.provenance.policy.model, 120);
+        }
+    }
+    compact
+}
+
+fn cap_text(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
 }
 
 /// Append `### <path>` and the file's full content in a fence longer than any
@@ -200,14 +382,13 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn prompt_shows_every_editable_file_in_full() {
+    fn temp_bundle(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let state = std::env::temp_dir().join(format!(
-            "sim-proposer-prompt-{}-{nanos}",
+            "sim-proposer-{label}-{}-{nanos}",
             std::process::id()
         ));
         let root = harness_artifact::bundle_layout::init_bundle(
@@ -216,14 +397,28 @@ mod tests {
             "coding_source",
         )
         .unwrap();
-        let system = std::fs::read_to_string(root.join("prompts/system.md")).unwrap();
-        let sim = harness_schema::SimRecord::empty();
-        let feedback = crate::proposer::Feedback {
+        (state, root)
+    }
+
+    fn empty_feedback() -> crate::proposer::Feedback {
+        crate::proposer::Feedback {
             failing: Vec::new(),
             passed: Vec::new(),
             score: 0.0,
             notes: String::new(),
             failures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn prompt_shows_every_editable_file_in_full() {
+        let (state, root) = temp_bundle("prompt");
+        let system = std::fs::read_to_string(root.join("prompts/system.md")).unwrap();
+        let sim = harness_schema::SimRecord::empty();
+        let feedback = empty_feedback();
+        let policy = harness_schema::PolicyRef {
+            provider: "ollama".into(),
+            model: "llama3.2".into(),
         };
         let context = ProposeContext {
             harness: &root,
@@ -231,6 +426,8 @@ mod tests {
             feedback: &feedback,
             history: &[],
             k: 2,
+            policy: &policy,
+            benchmark: "local_coding_v1",
         };
         let prompt = build_prompt(&context).unwrap();
         std::fs::remove_dir_all(&state).unwrap();
@@ -241,7 +438,78 @@ mod tests {
         assert!(prompt.contains("### harness.json"));
         assert!(prompt.contains("### prompts/task.md"));
         let harness_at = prompt.find("## Current harness").unwrap();
-        assert!(harness_at < prompt.find("## Current SIM").unwrap());
+        let setting_at = prompt.find("## Current setting").unwrap();
+        let sim_at = prompt.find("## Current SIM").unwrap();
+        assert!(harness_at < setting_at);
+        assert!(setting_at < sim_at);
+        assert_eq!(prompt.matches("## Current setting").count(), 1);
+        assert!(prompt.contains("provider: ollama · model: llama3.2 · benchmark: local_coding_v1"));
+    }
+
+    #[test]
+    fn small_window_drops_history_before_giving_up() {
+        let (state, root) = temp_bundle("budget");
+        let sim = harness_schema::SimRecord::empty();
+        let feedback = empty_feedback();
+        let problem = harness_schema::ProblemId::parse("P1").unwrap();
+        let history: Vec<crate::proposer::RoundSummary> = (0..512)
+            .map(|round| crate::proposer::RoundSummary {
+                round,
+                score: 90.0,
+                accepted: true,
+                problem: Some(problem.clone()),
+            })
+            .collect();
+        let policy = harness_schema::PolicyRef {
+            provider: "ollama".into(),
+            model: "llama3.2".into(),
+        };
+        let context = ProposeContext {
+            harness: &root,
+            sim: &sim,
+            feedback: &feedback,
+            history: &history,
+            k: 2,
+            policy: &policy,
+            benchmark: "local_coding_v1",
+        };
+        let config = ProviderConfig::from_preset("ollama").unwrap();
+        let (prompt, trim) = bounded_prompt(&context, &config).unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
+
+        let (budget, _, _) = prompt_budget(&config);
+        assert!(estimate_tokens(&prompt) <= budget);
+        assert_eq!(trim, PromptTrim::DropHistory);
+        assert!(!prompt.contains("## Earlier rounds"));
+        assert!(prompt.contains("## Latest feedback"));
+    }
+
+    #[test]
+    fn an_impossible_budget_names_the_budget_and_dropped_context() {
+        let (state, root) = temp_bundle("impossible");
+        let sim = harness_schema::SimRecord::empty();
+        let feedback = empty_feedback();
+        let policy = harness_schema::PolicyRef {
+            provider: "ollama".into(),
+            model: "llama3.2".into(),
+        };
+        let context = ProposeContext {
+            harness: &root,
+            sim: &sim,
+            feedback: &feedback,
+            history: &[],
+            k: 2,
+            policy: &policy,
+            benchmark: "local_coding_v1",
+        };
+        let mut config = ProviderConfig::from_preset("ollama").unwrap();
+        config.context_window = 256;
+        let error = bounded_prompt(&context, &config).unwrap_err();
+        std::fs::remove_dir_all(&state).unwrap();
+
+        assert!(error.message.contains("budget"), "{}", error.message);
+        assert!(error.message.contains("256"), "{}", error.message);
+        assert!(error.message.contains("history"), "{}", error.message);
     }
 
     #[test]

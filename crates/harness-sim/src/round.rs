@@ -177,6 +177,8 @@ pub fn run_round(
         feedback: &config.feedback,
         history: &config.history,
         k: config.k,
+        policy: &config.policy,
+        benchmark: &config.benchmark,
     };
     let candidates: Vec<Candidate> = proposer
         .propose(&propose_context)
