@@ -9,7 +9,8 @@
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use harness_daemon::{chat_once_with, ChatOptions, ChatOutcome};
 use harness_loop::StepRecord;
@@ -22,7 +23,14 @@ const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
 const GTK_WRAP_WORD_CHAR: c_int = 3;
+const GTK_RESPONSE_ACCEPT: c_int = -3;
+const GTK_RESPONSE_CANCEL: c_int = -6;
+const GTK_DIALOG_MODAL: c_int = 1;
+const GTK_DIALOG_DESTROY_WITH_PARENT: c_int = 2;
+const GDK_SHIFT_MASK: c_uint = 1;
+const GTK_ACCEL_VISIBLE: c_int = 1;
 const G_SOURCE_REMOVE: c_int = 0;
+const G_SOURCE_CONTINUE: c_int = 1;
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
 
 /// Opaque `GtkTextIter`: GTK3's struct is far smaller, but the FFI only needs
@@ -46,6 +54,20 @@ extern "C" {
         child: *mut c_void,
         tab_label: *mut c_void,
     ) -> c_int;
+    fn gtk_paned_new(orientation: c_int) -> *mut c_void;
+    fn gtk_paned_pack1(paned: *mut c_void, child: *mut c_void, resize: c_int, shrink: c_int);
+    fn gtk_paned_pack2(paned: *mut c_void, child: *mut c_void, resize: c_int, shrink: c_int);
+    fn gtk_paned_set_position(paned: *mut c_void, position: c_int);
+    fn gtk_accel_group_new() -> *mut c_void;
+    fn gtk_window_add_accel_group(window: *mut c_void, accel_group: *mut c_void);
+    fn gtk_widget_add_accelerator(
+        widget: *mut c_void,
+        accel_signal: *const c_char,
+        accel_group: *mut c_void,
+        accel_key: c_uint,
+        accel_mods: c_uint,
+        accel_flags: c_int,
+    );
     fn gtk_box_new(orientation: c_int, spacing: c_int) -> *mut c_void;
     fn gtk_box_pack_start(
         box_: *mut c_void,
@@ -57,6 +79,19 @@ extern "C" {
     fn gtk_button_new_with_label(label: *const c_char) -> *mut c_void;
     fn gtk_label_new(label: *const c_char) -> *mut c_void;
     fn gtk_label_set_text(label: *mut c_void, text: *const c_char);
+    fn gtk_label_set_line_wrap(label: *mut c_void, wrap: c_int);
+    fn gtk_label_set_max_width_chars(label: *mut c_void, chars: c_int);
+    fn gtk_dialog_new_with_buttons(
+        title: *const c_char,
+        parent: *mut c_void,
+        flags: c_int,
+        first_button_text: *const c_char,
+        ...
+    ) -> *mut c_void;
+    fn gtk_dialog_run(dialog: *mut c_void) -> c_int;
+    fn gtk_dialog_get_content_area(dialog: *mut c_void) -> *mut c_void;
+    fn gtk_widget_destroy(widget: *mut c_void);
+    fn gtk_widget_grab_focus(widget: *mut c_void);
     fn gtk_entry_new() -> *mut c_void;
     fn gtk_entry_get_text(entry: *mut c_void) -> *const c_char;
     fn gtk_entry_set_text(entry: *mut c_void, text: *const c_char);
@@ -107,6 +142,10 @@ extern "C" {
     fn gtk_widget_set_margin_end(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_top(widget: *mut c_void, margin: c_int);
     fn gtk_widget_set_margin_bottom(widget: *mut c_void, margin: c_int);
+    fn gtk_widget_set_size_request(widget: *mut c_void, width: c_int, height: c_int);
+    fn gtk_widget_get_allocated_width(widget: *mut c_void) -> c_int;
+    fn gtk_widget_get_allocated_height(widget: *mut c_void) -> c_int;
+    fn gtk_widget_queue_draw(widget: *mut c_void);
     fn gtk_css_provider_new() -> *mut c_void;
     fn gtk_css_provider_load_from_data(
         provider: *mut c_void,
@@ -127,6 +166,16 @@ extern "C" {
     fn gdk_screen_get_default() -> *mut c_void;
 }
 
+#[link(name = "cairo")]
+#[allow(dead_code)]
+extern "C" {
+    fn cairo_set_source_rgba(cr: *mut c_void, r: f64, g: f64, b: f64, a: f64);
+    fn cairo_paint(cr: *mut c_void);
+    fn cairo_arc(cr: *mut c_void, x: f64, y: f64, radius: f64, angle1: f64, angle2: f64);
+    fn cairo_fill(cr: *mut c_void);
+    fn cairo_new_path(cr: *mut c_void);
+}
+
 #[link(name = "gobject-2.0")]
 #[allow(dead_code)]
 extern "C" {
@@ -145,6 +194,11 @@ extern "C" {
 #[allow(dead_code)]
 extern "C" {
     fn g_idle_add(
+        function: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        data: *mut c_void,
+    ) -> c_uint;
+    fn g_timeout_add(
+        interval: u32,
         function: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
         data: *mut c_void,
     ) -> c_uint;
@@ -179,6 +233,11 @@ struct App {
     sim_text: String,
     provider_buffer: *mut c_void,
     provider_text: String,
+    split: *mut c_void,
+    activity_pane: *mut c_void,
+    activity_buffer: *mut c_void,
+    activity_text: String,
+    split_open: bool,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -186,6 +245,8 @@ static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 enum Update {
     /// The worker stores the turn here; the GTK-thread idle callback takes it.
     Chat(Arc<Mutex<Option<Result<ChatDone, String>>>>),
+    /// Session id plus the rendered stored transcript, loaded off-thread.
+    Transcript(Result<(String, String), String>),
     Progress(String),
     Runs(Result<String, String>),
     Sessions(Result<String, String>),
@@ -238,6 +299,29 @@ impl App {
             sim_text: String::new(),
             provider_buffer: std::ptr::null_mut(),
             provider_text: String::new(),
+            split: std::ptr::null_mut(),
+            activity_pane: std::ptr::null_mut(),
+            activity_buffer: std::ptr::null_mut(),
+            activity_text: String::new(),
+            split_open: false,
+        }
+    }
+
+    /// Appends one activity line, trimming from the front on a char boundary
+    /// when the log exceeds 32 KiB so the pane stays bounded over long turns.
+    fn activity_append(&mut self, text: &str) {
+        self.activity_text.push_str(text);
+        self.activity_text.push('\n');
+        const LIMIT: usize = 32 * 1024;
+        if self.activity_text.len() > LIMIT {
+            let mut cut = self.activity_text.len() - LIMIT;
+            while cut < self.activity_text.len() && !self.activity_text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.activity_text.drain(..cut);
+        }
+        unsafe {
+            set_buffer_text(self.activity_buffer, &self.activity_text);
         }
     }
 
@@ -314,6 +398,9 @@ unsafe fn set_entry_text(entry: *mut c_void, text: &str) {
 }
 
 unsafe fn entry_text(entry: *mut c_void) -> String {
+    if entry.is_null() {
+        return String::new();
+    }
     let raw = gtk_entry_get_text(entry);
     if raw.is_null() {
         String::new()
@@ -404,6 +491,31 @@ unsafe fn set_chat_status(app: &App, text: &str) {
     }
 }
 
+unsafe fn set_split(app: &mut App) {
+    if app.split.is_null() || app.activity_pane.is_null() {
+        return;
+    }
+    if app.split_open {
+        gtk_widget_set_no_show_all(app.activity_pane, 0);
+        gtk_widget_show_all(app.activity_pane);
+        let width = gtk_widget_get_allocated_width(app.split);
+        if width > 0 {
+            gtk_paned_set_position(app.split, (width as f64 * 0.62) as c_int);
+        }
+        set_chat_status(app, "split open · Shift+O to close");
+    } else {
+        gtk_widget_set_no_show_all(app.activity_pane, 1);
+        gtk_widget_set_visible(app.activity_pane, 0);
+        set_chat_status(app, "split closed · Shift+O to open");
+    }
+}
+
+unsafe extern "C" fn on_toggle_split(_button: *mut c_void, data: *mut c_void) {
+    let app = app_mut(data);
+    app.split_open = !app.split_open;
+    set_split(app);
+}
+
 unsafe extern "C" fn on_destroy(_window: *mut c_void, _data: *mut c_void) {
     gtk_main_quit();
 }
@@ -426,6 +538,7 @@ unsafe extern "C" fn on_chat_send(_button: *mut c_void, data: *mut c_void) {
     set_entry_text(app.chat_entry, "");
     set_chat_status(app, "thinking…");
     app.chat_append(&format!("**You:** {prompt}\n\n"));
+    app.activity_append("sent prompt");
 
     let root = app.root.clone();
     let session = app.session.clone();
@@ -469,36 +582,112 @@ unsafe extern "C" fn on_chat_stop(_button: *mut c_void, data: *mut c_void) {
     }
     app.chat_cancel.store(true, Ordering::SeqCst);
     set_chat_status(app, "stopping after the current tool call…");
+    app.activity_append("stop requested");
+}
+
+/// Grants `prefix` for the active session. Shared by the Approve button and the
+/// modal approval prompt; returns the number of grants written.
+unsafe fn grant_approval(app: &mut App, prefix: &str) -> Result<usize, String> {
+    let Some(session) = app.session.clone() else {
+        return Err("no session to approve".into());
+    };
+    if app.chat_busy {
+        return Err("wait for the running turn before approving".into());
+    }
+    let root = app.root.clone();
+    let grants = harness_daemon::chat::approve_session(&root, &session, prefix)
+        .map_err(|error| error.to_string())?;
+    let count = grants.len();
+    if !app.approval_entry.is_null() {
+        set_entry_text(app.approval_entry, "");
+    }
+    set_chat_status(
+        app,
+        &format!("approved {prefix:?}; grants: {count} · send the prompt again"),
+    );
+    set_approval_visible(app, false);
+    Ok(count)
 }
 
 unsafe extern "C" fn on_chat_approve(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
-    let Some(session) = app.session.clone() else {
-        set_chat_status(app, "no session to approve");
-        return;
-    };
-    if app.chat_busy {
-        set_chat_status(app, "wait for the running turn before approving");
-        return;
-    }
     let prefix = entry_text(app.approval_entry).trim().to_string();
     if prefix.is_empty() {
         set_chat_status(app, "enter an approval prefix or tool name");
         return;
     }
-    let root = app.root.clone();
-    match harness_daemon::chat::approve_session(&root, &session, &prefix) {
-        Ok(grants) => {
-            set_chat_status(
-                app,
-                &format!(
-                    "approved {prefix:?}; grants: {} · send the prompt again",
-                    grants.len()
-                ),
-            );
-            set_entry_text(app.approval_entry, "");
+    if let Err(error) = grant_approval(app, &prefix) {
+        set_chat_status(app, &format!("approval failed: {error}"));
+    }
+}
+
+/// Shows a modal dialog naming the tool, reason and command for `pending`.
+/// `gtk_dialog_run` runs a nested loop inside the idle callback; the dialog is
+/// destroyed before the grant is attempted, so no borrow spans that loop.
+unsafe fn prompt_approval(app: &mut App, pending: &harness_loop::run_report::PendingApproval) {
+    if app.window.is_null() {
+        return;
+    }
+    let prefix = pending
+        .arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+        .unwrap_or(pending.tool.as_str())
+        .to_string();
+    app.activity_append(&format!("approval needed: {} {}", pending.tool, prefix));
+    let title = cstring("Approval needed");
+    let approve = cstring("Approve");
+    let cancel = cstring("Cancel");
+    let dialog = gtk_dialog_new_with_buttons(
+        title.as_ptr(),
+        app.window,
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        approve.as_ptr(),
+        GTK_RESPONSE_ACCEPT,
+        cancel.as_ptr(),
+        GTK_RESPONSE_CANCEL,
+        std::ptr::null::<c_char>(),
+    );
+    if dialog.is_null() {
+        return;
+    }
+    let content = gtk_dialog_get_content_area(dialog);
+    if !content.is_null() {
+        let body = cstring(&format!(
+            "Approval needed\n\nTool: {}\nReason: {}\n\nCommand / prefix:\n{}",
+            pending.tool, pending.reason, prefix
+        ));
+        let hint = cstring(
+            "The grant is stored for this session; send the same prompt again after approving.",
+        );
+        let list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        if !list.is_null() {
+            let label = gtk_label_new(body.as_ptr());
+            if !label.is_null() {
+                gtk_label_set_line_wrap(label, 1);
+                gtk_label_set_max_width_chars(label, 72);
+                gtk_box_pack_start(list, label, 0, 0, 8);
+            }
+            let note = gtk_label_new(hint.as_ptr());
+            if !note.is_null() {
+                gtk_label_set_line_wrap(note, 1);
+                gtk_label_set_max_width_chars(note, 72);
+                style_widget(note, "subtitle");
+                gtk_box_pack_start(list, note, 0, 0, 8);
+            }
+            gtk_container_add(content, list);
         }
-        Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
+    }
+    gtk_widget_show_all(dialog);
+    let response = gtk_dialog_run(dialog);
+    gtk_widget_destroy(dialog);
+    if response == GTK_RESPONSE_ACCEPT {
+        match grant_approval(app, &prefix) {
+            Ok(_) => app.chat_append(&format!("**Approved:** `{prefix}`\n\n")),
+            Err(error) => set_chat_status(app, &format!("approval failed: {error}")),
+        }
+    } else {
+        set_chat_status(app, "approval cancelled");
     }
 }
 
@@ -561,6 +750,32 @@ unsafe extern "C" fn on_session_resume(_button: *mut c_void, data: *mut c_void) 
     ));
 }
 
+/// One leaked pick per session button: the widget outlives the stack that made
+/// it, and the app itself lives until the process exits, so no cleanup runs.
+struct SessionPick {
+    app: *mut c_void,
+    id: String,
+}
+
+unsafe extern "C" fn on_session_pick(_button: *mut c_void, data: *mut c_void) {
+    let pick = &*(data as *const SessionPick);
+    let app = app_mut(pick.app);
+    if app.chat_busy {
+        return;
+    }
+    let id = pick.id.clone();
+    app.session = Some(id.clone());
+    set_approval_visible(app, false);
+    set_chat_status(app, &format!("loading session {id}…"));
+    let root = app.root.clone();
+    std::thread::spawn(move || {
+        let result = harness_daemon::chat::session_transcript(&root, &id)
+            .map_err(|error| error.to_string())
+            .map(|text| (id, text));
+        schedule(Update::Transcript(result));
+    });
+}
+
 unsafe extern "C" fn on_sim_load(_button: *mut c_void, data: *mut c_void) {
     let app = app_mut(data);
     let requested = entry_text(app.sim_entry).trim().to_string();
@@ -610,6 +825,93 @@ unsafe extern "C" fn on_provider_test(_button: *mut c_void, _data: *mut c_void) 
     });
 }
 
+/// Reference instant for the animation clock; initialized on first paint.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Draws the drifting aurora glows and the twinkling sparkles behind everything
+/// else. The window's CSS background is transparent, so this painting is what
+/// the translucent panels sit on top of.
+unsafe extern "C" fn on_background_draw(
+    widget: *mut c_void,
+    cr: *mut c_void,
+    _data: *mut c_void,
+) -> c_int {
+    if cr.is_null() || widget.is_null() {
+        return 0;
+    }
+    let w = gtk_widget_get_allocated_width(widget) as f64;
+    let h = gtk_widget_get_allocated_height(widget) as f64;
+    if w <= 0.0 || h <= 0.0 {
+        return 0;
+    }
+    let t = START.elapsed().as_secs_f64();
+
+    // Opaque night base.
+    cairo_set_source_rgba(cr, 0.02, 0.04, 0.09, 1.0);
+    cairo_paint(cr);
+
+    // Three slow, overlapping aurora glows.
+    const AURORA: [(f64, f64, f64, f64); 3] = [
+        (0.05, 0.55, 0.55, 0.0),
+        (0.25, 0.25, 0.75, 2.1),
+        (0.65, 0.25, 0.45, 4.2),
+    ];
+    for (r, g, b, phase) in AURORA {
+        let cx = w * (0.5 + 0.28 * (t * 0.07 + phase).sin());
+        let cy = h * (0.5 + 0.22 * (t * 0.05 + phase * 1.7).cos());
+        let base = 210.0 + 40.0 * phase.sin();
+        let mut step = 0;
+        while step < 8 {
+            let radius = base * (1.0 - step as f64 * 0.11);
+            let alpha = 0.012 + step as f64 * 0.005;
+            cairo_set_source_rgba(cr, r, g, b, alpha);
+            cairo_arc(cr, cx, cy, radius, 0.0, std::f64::consts::TAU);
+            cairo_fill(cr);
+            cairo_new_path(cr);
+            step += 1;
+        }
+    }
+
+    // Sparkles drifting along Lissajous paths, twinkling gently.
+    for i in 0..32 {
+        let phase = i as f64 * 0.618 * std::f64::consts::TAU;
+        let speed = 0.6 + (i % 5) as f64 * 0.13;
+        let x = w * (0.5 + 0.44 * (t * 0.11 + phase).sin());
+        let y = h * (0.5 + 0.40 * (t * 0.09 + phase * 1.31).cos());
+        let alpha = 0.10 + 0.35 * (0.5 + 0.5 * (t * speed + phase).sin());
+        let radius = 1.2 + (i % 3) as f64 * 0.6;
+
+        cairo_set_source_rgba(cr, 0.55, 0.85, 0.85, alpha * 0.25);
+        cairo_arc(cr, x, y, radius * 3.2, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+
+        cairo_set_source_rgba(cr, 0.65, 0.90, 0.90, alpha * 0.55);
+        cairo_arc(cr, x, y, radius * 1.8, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+
+        cairo_set_source_rgba(cr, 0.85, 0.98, 0.97, alpha);
+        cairo_arc(cr, x, y, radius, 0.0, std::f64::consts::TAU);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+    }
+
+    0
+}
+
+/// Requests a repaint every ~33 ms; the draw handler does the rest.
+unsafe extern "C" fn on_frame(_data: *mut c_void) -> c_int {
+    let app = APP.load(Ordering::SeqCst);
+    if !app.is_null() {
+        let window = (*app).window;
+        if !window.is_null() {
+            gtk_widget_queue_draw(window);
+        }
+    }
+    G_SOURCE_CONTINUE
+}
+
 unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
     let update = Box::from_raw(data as *mut Update);
     let app = &mut *APP.load(Ordering::SeqCst);
@@ -636,6 +938,10 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                         },
                         done.run_id, done.session_id
                     ));
+                    app.activity_append(&format!(
+                        "{} · {} turn(s) · {} tool call(s) · {} in / {} out tokens",
+                        done.status, done.turns, done.tool_calls, done.tokens_in, done.tokens_out
+                    ));
                     if let Some(pending) = done.pending_approvals.first() {
                         if let Some(command) = pending
                             .arguments
@@ -656,6 +962,11 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                                 app,
                                 &format!("approval needed for {} — click Approve", pending.tool),
                             );
+                        }
+                        set_approval_visible(app, true);
+                        prompt_approval(app, pending);
+                        if !app.approval_entry.is_null() {
+                            gtk_widget_grab_focus(app.approval_entry);
                         }
                     } else {
                         set_chat_status(
@@ -689,7 +1000,24 @@ unsafe extern "C" fn idle_trampoline(data: *mut c_void) -> c_int {
                 }
             }
         }
-        Update::Progress(text) => set_chat_status(app, &text),
+        Update::Transcript(result) => match result {
+            Ok((id, text)) => {
+                app.session = Some(id.clone());
+                set_buffer_text(app.chat_history, "");
+                app.chat_append(&format!("**Resumed session** `{id}`\n\n"));
+                app.chat_append(&text);
+                set_chat_status(app, &format!("session {id} loaded"));
+                app.activity_append(&format!("session {id} loaded"));
+            }
+            Err(message) => {
+                set_chat_status(app, &format!("cannot load session: {message}"));
+                app.activity_append(&format!("session load failed: {message}"));
+            }
+        },
+        Update::Progress(text) => {
+            app.activity_append(&format!("· {text}"));
+            set_chat_status(app, &text);
+        }
         Update::Runs(result) => match result {
             Ok(text) => {
                 app.runs_text = text;
@@ -750,6 +1078,30 @@ fn chat_done(outcome: ChatOutcome) -> ChatDone {
         approvals_required: outcome.approvals_required,
         pending_approvals: outcome.pending_approvals.clone(),
     }
+}
+
+fn session_ids(root: &Path) -> Vec<String> {
+    let dir = root.join(".sim_harn").join("sessions");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        items.push((modified, stem.to_string()));
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.0));
+    items.into_iter().take(14).map(|(_, id)| id).collect()
 }
 
 fn load_runs(root: &Path) -> Result<String, String> {
@@ -977,26 +1329,30 @@ unsafe fn margins(widget: *mut c_void, margin: c_int) {
 
 unsafe fn install_css() {
     let css = r#"
-window { background-color: #0b1220; color: #e5e7eb; }
-notebook { background-color: #0b1220; }
-notebook header { background-color: #0f172a; border-bottom: 1px solid #1e293b; }
-notebook tab { padding: 9px 18px; color: #94a3b8; font-weight: 600; }
+window { background-color: transparent; color: #e5e7eb; }
+box#shell { padding: 14px; }
+notebook { background-color: rgba(9, 14, 28, 0.55); border-radius: 18px; padding: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+notebook header { background-color: rgba(15, 23, 42, 0.55); border-bottom: 1px solid rgba(148, 163, 184, 0.18); border-radius: 14px 14px 0 0; }
+notebook tab { padding: 9px 18px; color: rgba(148, 163, 184, 0.9); font-weight: 600; border-radius: 10px; }
 notebook tab:checked { color: #5eead4; box-shadow: inset 0 -2px 0 #14b8a6; }
-button { padding: 7px 14px; border-radius: 8px; border: 1px solid #334155; background-image: none; background-color: #1e293b; color: #e2e8f0; }
-button:hover { background-color: #334155; }
-button:disabled { color: #475569; background-color: #0f172a; }
-entry { background-color: #0b1220; color: #e2e8f0; border: 1px solid #1e293b; border-radius: 8px; padding: 7px; }
-textview text { background-color: #0b1220; color: #e2e8f0; }
-label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
-label#subtitle { color: #64748b; font-size: 12px; }
-label#status { color: #94a3b8; font-family: monospace; font-size: 12px; }
-box#brand { padding: 14px 18px 10px 18px; background-color: #0f172a; }
-textview#chat { padding: 10px 12px; }
-textview#chat text { font-size: 13.5px; color: #e5e7eb; }
 notebook tab:hover { color: #cbd5e1; }
+button { padding: 7px 14px; border-radius: 10px; border: 1px solid rgba(148, 163, 184, 0.22); background-image: none; background-color: rgba(30, 41, 59, 0.55); color: #e2e8f0; }
+button:hover { background-color: rgba(51, 65, 85, 0.7); }
+button:disabled { color: rgba(148, 163, 184, 0.5); background-color: rgba(15, 23, 42, 0.4); border-color: rgba(148, 163, 184, 0.12); }
+button:active { background-color: rgba(15, 118, 110, 0.85); color: #f0fdfa; }
+entry { background-color: rgba(30, 41, 59, 0.45); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 10px; padding: 7px 10px; }
 entry:focus { border-color: #14b8a6; }
-button:active { background-color: #0f766e; color: #f0fdfa; }
-scrollbar slider { background-color: #1e293b; border-radius: 6px; }
+scrolledwindow, viewport { background-color: transparent; }
+textview text { background-color: rgba(8, 13, 26, 0.72); color: #e2e8f0; }
+textview#chat { padding: 10px 12px; }
+textview#chat text { font-size: 13.5px; background-color: rgba(8, 13, 26, 0.55); border-radius: 14px; color: #e5e7eb; }
+label#title { font-size: 20px; font-weight: 800; color: #f8fafc; }
+label#subtitle { color: rgba(148, 163, 184, 0.85); font-size: 12px; }
+label#status { color: rgba(148, 163, 184, 0.9); font-family: monospace; font-size: 12px; }
+box#brand { padding: 14px 18px 10px 18px; background-color: rgba(15, 23, 42, 0.55); border-radius: 14px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
+box#rail { background-color: rgba(10, 16, 30, 0.5); border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 16px; padding: 12px; }
+label#rail-title { font-weight: 800; font-size: 13px; color: #e2e8f0; }
+scrollbar slider { background-color: rgba(30, 41, 59, 0.8); border-radius: 6px; }
 "#;
     let provider = gtk_css_provider_new();
     if provider.is_null() {
@@ -1017,14 +1373,19 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(window, cstring("sim_harn — native harness").as_ptr());
     gtk_window_set_default_size(window, 1180, 820);
+    connect(window, "draw", on_background_draw as *const (), data);
     connect(
         window,
         "destroy",
         on_destroy as *const (),
         std::ptr::null_mut(),
     );
+    g_timeout_add(33, Some(on_frame), std::ptr::null_mut());
+    let accel_group = gtk_accel_group_new();
+    gtk_window_add_accel_group(window, accel_group);
 
     let shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    style_widget(shell, "shell");
     let brand = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     style_widget(brand, "brand");
     let title = gtk_label_new(cstring("sim_harn").as_ptr());
@@ -1033,15 +1394,66 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     style_widget(subtitle, "subtitle");
     gtk_box_pack_start(brand, title, 0, 0, 0);
     gtk_box_pack_start(brand, subtitle, 0, 0, 0);
+    let split_button = gtk_button_new_with_label(cstring("Split").as_ptr());
+    gtk_box_pack_start(brand, split_button, 0, 0, 0);
     gtk_box_pack_start(shell, brand, 0, 0, 0);
 
+    let paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     let notebook = gtk_notebook_new();
-    gtk_box_pack_start(shell, notebook, 1, 1, 0);
+    gtk_paned_pack1(paned, notebook, 1, 0);
+    gtk_box_pack_start(shell, paned, 1, 1, 0);
     gtk_container_add(window, shell);
 
     // Chat ---------------------------------------------------------------
+    let chat_split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    margins(chat_split, 16);
+
+    // Persistent session rail on the left.
+    let rail = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    style_widget(rail, "rail");
+    gtk_widget_set_size_request(rail, 210, -1);
+    let rail_title = gtk_label_new(cstring("Sessions").as_ptr());
+    style_widget(rail_title, "rail-title");
+    gtk_box_pack_start(rail, rail_title, 0, 0, 0);
+    let rail_new = gtk_button_new_with_label(cstring("New chat").as_ptr());
+    gtk_box_pack_start(rail, rail_new, 0, 0, 0);
+    let rail_scroll = gtk_scrolled_window_new(std::ptr::null_mut(), std::ptr::null_mut());
+    let rail_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    let stored_sessions = session_ids(&app.root);
+    if stored_sessions.is_empty() {
+        let empty = gtk_label_new(cstring("No sessions yet").as_ptr());
+        style_widget(empty, "subtitle");
+        gtk_box_pack_start(rail_list, empty, 0, 0, 0);
+    } else {
+        for id in &stored_sessions {
+            let short: String = id
+                .chars()
+                .rev()
+                .take(8)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let button = gtk_button_new_with_label(cstring(&short).as_ptr());
+            let pick = Box::into_raw(Box::new(SessionPick {
+                app: data,
+                id: id.clone(),
+            }));
+            connect(
+                button,
+                "clicked",
+                on_session_pick as *const (),
+                pick as *mut c_void,
+            );
+            gtk_box_pack_start(rail_list, button, 0, 0, 0);
+        }
+    }
+    gtk_container_add(rail_scroll, rail_list);
+    gtk_box_pack_start(rail, rail_scroll, 1, 1, 0);
+    gtk_box_pack_start(chat_split, rail, 0, 0, 0);
+
+    // Transcript column beside the rail.
     let chat_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    margins(chat_page, 16);
     let (chat_scroll, chat_view, chat_buffer) = chat_text_area();
     gtk_box_pack_start(chat_page, chat_scroll, 1, 1, 0);
 
@@ -1067,7 +1479,8 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     let chat_status = gtk_label_new(cstring("ready").as_ptr());
     style_widget(chat_status, "status");
     gtk_box_pack_start(chat_page, chat_status, 0, 0, 0);
-    gtk_notebook_append_page(notebook, chat_page, tab_label("Chat"));
+    gtk_box_pack_start(chat_split, chat_page, 1, 1, 0);
+    gtk_notebook_append_page(notebook, chat_split, tab_label("Chat"));
 
     // Runs ---------------------------------------------------------------
     let runs_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1127,8 +1540,26 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     gtk_box_pack_start(provider_page, provider_scroll, 1, 1, 0);
     gtk_notebook_append_page(notebook, provider_page, tab_label("Provider"));
 
+    // Activity pane ------------------------------------------------------
+    let activity_pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    margins(activity_pane, 12);
+    let activity_title = gtk_label_new(cstring("Activity").as_ptr());
+    style_widget(activity_title, "rail-title");
+    gtk_box_pack_start(activity_pane, activity_title, 0, 0, 0);
+    let (activity_scroll, activity_buffer) = text_area(
+        "Activity log · steps, approvals, sessions, errors.\n\
+         Shift+O or the Split button toggles this pane.\n",
+    );
+    gtk_box_pack_start(activity_pane, activity_scroll, 1, 1, 0);
+    gtk_paned_pack2(paned, activity_pane, 0, 0);
+    gtk_widget_set_no_show_all(activity_pane, 1);
+    gtk_widget_set_visible(activity_pane, 0);
+
     // Wire state and signals. All later mutation goes through `data`.
     app.window = window;
+    app.split = paned;
+    app.activity_pane = activity_pane;
+    app.activity_buffer = activity_buffer;
     app.chat_history = chat_buffer;
     app.chat_end_mark = if chat_buffer.is_null() {
         std::ptr::null_mut()
@@ -1163,6 +1594,7 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
     connect(chat_stop, "clicked", on_chat_stop as *const (), data);
     connect(chat_approve, "clicked", on_chat_approve as *const (), data);
     connect(chat_new, "clicked", on_chat_new as *const (), data);
+    connect(rail_new, "clicked", on_chat_new as *const (), data);
     connect(runs_refresh, "clicked", on_runs_refresh as *const (), data);
     connect(
         sessions_refresh,
@@ -1182,6 +1614,15 @@ unsafe fn build_ui(app: &mut App, data: *mut c_void) {
         "clicked",
         on_provider_test as *const (),
         data,
+    );
+    connect(split_button, "clicked", on_toggle_split as *const (), data);
+    gtk_widget_add_accelerator(
+        split_button,
+        cstring("clicked").as_ptr(),
+        accel_group,
+        0x6f,
+        GDK_SHIFT_MASK,
+        GTK_ACCEL_VISIBLE,
     );
 
     gtk_widget_show_all(window);
