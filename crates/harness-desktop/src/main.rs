@@ -1323,52 +1323,55 @@ unsafe extern "C" fn on_background_draw(
         }
     }
 
-    // Sparkles drifting along Lissajous paths, biased into the top band so
-    // they lace across the header without crowding the text below.
-    for i in 0..48 {
-        let phase = i as f64 * 0.618 * std::f64::consts::TAU;
-        let speed = 0.6 + (i % 5) as f64 * 0.13;
-        let x = w * (0.5 + 0.47 * (t * 0.11 + phase).sin());
-        let y = h * (0.02 + 0.34 * (0.5 + 0.5 * (t * 0.09 + phase * 1.31).cos()));
-        let alpha = 0.10 + 0.35 * (0.5 + 0.5 * (t * speed + phase).sin());
-        let radius = 1.2 + (i % 3) as f64 * 0.6;
+    // Even sparkle field: an 8×7 stratified grid, each mote drifting inside
+    // its own cell so coverage stays uniform without looking like a lattice.
+    const COLS: usize = 8;
+    const ROWS: usize = 7;
+    for i in 0..COLS * ROWS {
+        let col = (i % COLS) as f64;
+        let row = (i / COLS) as f64;
+        let phase = i as f64 * 2.399_963 + 0.7; // golden angle
+        let cell_x = (col + 0.5) / COLS as f64;
+        let cell_y = (row + 0.5) / ROWS as f64;
+        let drift = 0.14 + (i % 4) as f64 * 0.03;
+        let x = w * (cell_x + drift * (t * 0.05 + phase).sin() / COLS as f64);
+        let y = h * (cell_y + drift * (t * 0.04 + phase * 1.7).cos() / ROWS as f64);
+        let alpha = 0.08 + 0.26 * (0.5 + 0.5 * (t * (0.45 + (i % 5) as f64 * 0.08) + phase).sin());
+        let radius = 0.9 + (i % 3) as f64 * 0.45;
+        let (r, g, b) = match i % 3 {
+            0 => (0.80, 0.96, 0.95),
+            1 => (0.62, 0.86, 0.96),
+            _ => (0.86, 0.82, 1.0),
+        };
 
-        cairo_set_source_rgba(cr, 0.55, 0.85, 0.85, alpha * 0.25);
-        cairo_arc(cr, x, y, radius * 3.2, 0.0, std::f64::consts::TAU);
+        cairo_set_source_rgba(cr, r, g, b, alpha * 0.30);
+        cairo_arc(cr, x, y, radius * 2.8, 0.0, std::f64::consts::TAU);
         cairo_fill(cr);
         cairo_new_path(cr);
 
-        cairo_set_source_rgba(cr, 0.65, 0.90, 0.90, alpha * 0.55);
-        cairo_arc(cr, x, y, radius * 1.8, 0.0, std::f64::consts::TAU);
-        cairo_fill(cr);
-        cairo_new_path(cr);
-
-        cairo_set_source_rgba(cr, 0.85, 0.98, 0.97, alpha);
+        cairo_set_source_rgba(cr, r, g, b, alpha);
         cairo_arc(cr, x, y, radius, 0.0, std::f64::consts::TAU);
         cairo_fill(cr);
         cairo_new_path(cr);
     }
 
-    // Six larger, slower twinkles in the top fifth keep that band alive.
-    for i in 0..6 {
-        let phase = i as f64 * 1.05 + 0.4;
-        let speed = 0.22 + (i % 3) as f64 * 0.07;
-        let x = w * (0.5 + 0.47 * (t * 0.07 + phase).sin());
-        let y = h * (0.02 + 0.16 * (0.5 + 0.5 * (t * 0.08 + phase * 1.7).cos()));
-        let alpha = (0.10 + 0.35 * (0.5 + 0.5 * (t * speed + phase).sin())) * 1.2;
-        let radius = (1.2 + (i % 3) as f64 * 0.6) * 1.4;
+    // Eight larger, slower twinkles wander the whole window on golden-angle
+    // phases, breaking the grid without clustering.
+    for i in 0..8 {
+        let phase = i as f64 * 2.399_963 + 0.4;
+        let x = w * (0.10 + 0.80 * (0.5 + 0.5 * (t * 0.05 + phase).sin()));
+        let y = h * (0.08 + 0.84 * (0.5 + 0.5 * (t * 0.045 + phase * 1.9).cos()));
+        let alpha = (0.10
+            + 0.24 * (0.5 + 0.5 * (t * (0.22 + (i % 3) as f64 * 0.05) + phase).sin()))
+        .min(0.38);
+        let radius = 1.8 + (i % 3) as f64 * 0.5;
 
         cairo_set_source_rgba(cr, 0.55, 0.85, 0.85, alpha * 0.25);
-        cairo_arc(cr, x, y, radius * 3.2, 0.0, std::f64::consts::TAU);
+        cairo_arc(cr, x, y, radius * 3.0, 0.0, std::f64::consts::TAU);
         cairo_fill(cr);
         cairo_new_path(cr);
 
-        cairo_set_source_rgba(cr, 0.65, 0.90, 0.90, alpha * 0.55);
-        cairo_arc(cr, x, y, radius * 1.8, 0.0, std::f64::consts::TAU);
-        cairo_fill(cr);
-        cairo_new_path(cr);
-
-        cairo_set_source_rgba(cr, 0.85, 0.98, 0.97, alpha.min(0.85));
+        cairo_set_source_rgba(cr, 0.88, 0.98, 0.97, alpha);
         cairo_arc(cr, x, y, radius, 0.0, std::f64::consts::TAU);
         cairo_fill(cr);
         cairo_new_path(cr);
